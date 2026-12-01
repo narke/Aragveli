@@ -140,6 +140,7 @@ cdrom: kernel initrd images
 run: cdrom $(USB_IMAGE)
 	qemu-system-i386 -m 256 -vga std \
 		-boot d \
+		-enable-kvm \
 		-netdev user,id=net0 \
 		-rtc base=localtime \
 		-device rtl8139,netdev=net0 \
