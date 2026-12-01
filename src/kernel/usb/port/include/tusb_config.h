@@ -4,6 +4,9 @@
 #define CFG_TUSB_OS           OPT_OS_CUSTOM
 #define CFG_TUSB_DEBUG        0
 
+void tusb_debug_breakpoint(void);
+#define CFG_TUSB_DEBUG_BREAKPOINT tusb_debug_breakpoint
+
 /* No MCU is selected, so declare the controller IP here */
 #define TUP_USBIP_OHCI
 #define TUP_USBIP_OHCI_NXP              /* reuses ohci_nxp.h, see step 3 */

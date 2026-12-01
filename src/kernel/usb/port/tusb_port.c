@@ -31,6 +31,12 @@ static volatile bool ohci_enabled;
 
 extern volatile uint32_t g_pit_ticks;
 
+void
+tusb_debug_breakpoint(void)
+{
+	kprintf("TinyUSB assert failed (often: *_sync from the USB thread)\n");
+}
+
 uint32_t
 tusb_time_millis_api(void)
 {
