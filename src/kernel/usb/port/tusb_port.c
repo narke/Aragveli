@@ -125,7 +125,8 @@ ohci_pci_probe(void)
 				dev->func, 0x10);
 		if (bar0 & 0x1)
 		{
-			return false;	// I/O BAR, OHCI must be MMIO
+			kprintf("OHCI I/O BAR %lx skipped (need MMIO)\n", bar0);
+			continue;
 		}
 
 		g_ohci_mmio = bar0 & ~0xFUL;
@@ -135,7 +136,7 @@ ohci_pci_probe(void)
 		{
 			kprintf("OHCI BAR %lx collides with kernel mapping\n",
 					g_ohci_mmio);
-			return false;
+			continue;
 		}
 
 		uint32_t cmd = pci_config_read_dword(dev->bus, dev->slot,

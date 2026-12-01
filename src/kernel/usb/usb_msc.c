@@ -9,21 +9,31 @@
 #include "tusb.h"
 #include "usb.h"
 
-#define MSC_SECTOR_SIZE   512
+#define MSC_SECTOR_SIZE    512
 #define MSC_BOUNCE_SECTORS 8
+#define MSC_MAX_LUNS       CFG_TUH_MSC_MAXLUN
+
+struct msc_slot
+{
+	struct block_device dev;
+	uint8_t             dev_addr;
+	uint8_t             lun;
+	bool                registered;
+	bool                active;
+};
 
 struct msc_request
 {
 	uint8_t       dev_addr;
+	uint8_t       lun;
 	uint32_t      lba;
 	uint16_t      count;
 	bool          write;
 	volatile bool ok;
 };
 
-static struct block_device msc_dev;
-static bool msc_registered;
-static volatile uint8_t msc_addr;
+static struct msc_slot slots[MSC_MAX_LUNS];
+static bool msc_inited;
 static uint8_t *bounce;
 static mutex_t *msc_lock;
 static mutex_t *msc_mount_lock;
@@ -91,12 +101,12 @@ usb_msc_service(void)
 
 	if (req->write)
 	{
-		ok = tuh_msc_write10(req->dev_addr, 0, bounce, req->lba,
+		ok = tuh_msc_write10(req->dev_addr, req->lun, bounce, req->lba,
 				req->count, msc_complete, (uintptr_t)req);
 	}
 	else
 	{
-		ok = tuh_msc_read10(req->dev_addr, 0, bounce, req->lba,
+		ok = tuh_msc_read10(req->dev_addr, req->lun, bounce, req->lba,
 				req->count, msc_complete, (uintptr_t)req);
 	}
 
@@ -108,12 +118,13 @@ usb_msc_service(void)
 }
 
 static status_t
-msc_transfer(uint32_t lba, uint8_t *dst, const uint8_t *src, uint32_t count,
-		bool write)
+msc_transfer(struct msc_slot *slot, uint32_t lba, uint8_t *dst,
+		const uint8_t *src, uint32_t count, bool write)
 {
 	status_t status = KERNEL_OK;
 
-	if (lba >= msc_dev.sector_count || count > msc_dev.sector_count - lba)
+	if (lba >= slot->dev.sector_count ||
+	    count > slot->dev.sector_count - lba)
 	{
 		return -KERNEL_INVALID_VALUE;
 	}
@@ -124,9 +135,11 @@ msc_transfer(uint32_t lba, uint8_t *dst, const uint8_t *src, uint32_t count,
 	{
 		uint16_t n = (uint16_t)(count < MSC_BOUNCE_SECTORS ? count : MSC_BOUNCE_SECTORS);
 		size_t len = n * MSC_SECTOR_SIZE;
-		struct msc_request req = { msc_addr, lba, n, write, false };
+		struct msc_request req = {
+			slot->dev_addr, slot->lun, lba, n, write, false
+		};
 
-		if (req.dev_addr == 0)
+		if (req.dev_addr == 0 || !slot->active)
 		{
 			status = -KERNEL_NO_SUCH_DEVICE;
 			break;
@@ -169,16 +182,52 @@ msc_transfer(uint32_t lba, uint8_t *dst, const uint8_t *src, uint32_t count,
 static status_t
 msc_read(struct block_device *dev, uint32_t lba, void *buf, uint32_t count)
 {
-	(void)dev;
-	return msc_transfer(lba, buf, NULL, count, false);
+	return msc_transfer(dev->data, lba, buf, NULL, count, false);
 }
 
 static status_t
 msc_write(struct block_device *dev, uint32_t lba, const void *buf,
 		uint32_t count)
 {
-	(void)dev;
-	return msc_transfer(lba, NULL, buf, count, true);
+	return msc_transfer(dev->data, lba, NULL, buf, count, true);
+}
+
+static bool
+msc_ensure_inited(void)
+{
+	if (msc_inited)
+	{
+		return true;
+	}
+
+	bounce         = malloc(MSC_BOUNCE_SECTORS * MSC_SECTOR_SIZE);
+	msc_lock       = mutex_create();
+	msc_done       = semaphore_create(0);
+	msc_mount_lock = mutex_create();
+
+	if (!bounce || !msc_lock || !msc_done || !msc_mount_lock)
+	{
+		return false;
+	}
+
+	msc_inited = true;
+	return true;
+}
+
+static void
+msc_slot_name(char *name, size_t n, uint8_t lun)
+{
+	/* "usb0" .. "usb9" — MSC_MAX_LUNS is small */
+	if (n < 5)
+	{
+		return;
+	}
+
+	name[0] = 'u';
+	name[1] = 's';
+	name[2] = 'b';
+	name[3] = (char)('0' + lun);
+	name[4] = '\0';
 }
 
 static void
@@ -221,8 +270,8 @@ msc_umount_thread(uint32_t arg)
 
 	mutex_lock(msc_mount_lock);
 
-	// Skip if a stick was plugged in again before this thread ran
-	if (msc_addr == 0)
+	// Skip if LUN 0 was plugged in again before this thread ran
+	if (!slots[0].active)
 	{
 		status_t status = vfs_umount("/mnt/usb");
 
@@ -243,47 +292,82 @@ msc_umount_thread(uint32_t arg)
 void
 tuh_msc_mount_cb(uint8_t dev_addr)
 {
-	uint32_t block_size = tuh_msc_get_block_size(dev_addr, 0);
+	uint8_t maxlun;
+	bool mount_lun0 = false;
 
-	if (block_size != MSC_SECTOR_SIZE)
+	if (!msc_ensure_inited())
 	{
-		kprintf("USB storage: unsupported block size %lu\n", block_size);
 		return;
 	}
 
-	if (!msc_registered)
+	maxlun = tuh_msc_get_maxlun(dev_addr);
+	if (maxlun > MSC_MAX_LUNS)
 	{
-		bounce   = malloc(MSC_BOUNCE_SECTORS * MSC_SECTOR_SIZE);
-		msc_lock = mutex_create();
-		msc_done = semaphore_create(0);
-		msc_mount_lock = mutex_create();
-
-		if (!bounce || !msc_lock || !msc_done || !msc_mount_lock)
-		{
-			return;
-		}
-
-		strzcpy(msc_dev.name, "usb0", sizeof(msc_dev.name));
-		msc_dev.sector_size = MSC_SECTOR_SIZE;
-		msc_dev.read  = msc_read;
-		msc_dev.write = msc_write;
-		blockdev_register(&msc_dev);
-		msc_registered = true;
+		maxlun = MSC_MAX_LUNS;
 	}
 
-	msc_dev.sector_count = tuh_msc_get_block_count(dev_addr, 0);
-	msc_addr = dev_addr;
+	for (uint8_t lun = 0; lun < maxlun; lun++)
+	{
+		uint32_t block_size = tuh_msc_get_block_size(dev_addr, lun);
+		struct msc_slot *slot = &slots[lun];
 
-	kprintf("USB storage: %lu sectors\n", msc_dev.sector_count);
+		if (block_size != MSC_SECTOR_SIZE)
+		{
+			kprintf("USB storage LUN %u: unsupported block size %lu\n",
+					lun, block_size);
+			continue;
+		}
+
+		if (!slot->registered)
+		{
+			msc_slot_name(slot->dev.name, sizeof(slot->dev.name), lun);
+			slot->dev.sector_size = MSC_SECTOR_SIZE;
+			slot->dev.read  = msc_read;
+			slot->dev.write = msc_write;
+			slot->dev.data  = slot;
+			slot->lun = lun;
+			blockdev_register(&slot->dev);
+			slot->registered = true;
+		}
+
+		slot->dev_addr = dev_addr;
+		slot->dev.sector_count = tuh_msc_get_block_count(dev_addr, lun);
+		slot->active = true;
+
+		kprintf("USB storage %s: %lu sectors (LUN %u)\n",
+				slot->dev.name, slot->dev.sector_count, lun);
+
+		if (lun == 0)
+		{
+			mount_lun0 = true;
+		}
+	}
 
 	// vfs_mount() reads sectors, which needs this (usb) thread to be free
-	thread_kernel_create("usb-mount", msc_mount_thread, NULL);
+	if (mount_lun0)
+	{
+		thread_kernel_create("usb-mount", msc_mount_thread, NULL);
+	}
 }
 
 void
 tuh_msc_umount_cb(uint8_t dev_addr)
 {
-	msc_addr = 0;
+	bool had_lun0 = false;
+
+	for (uint8_t i = 0; i < MSC_MAX_LUNS; i++)
+	{
+		if (slots[i].active && slots[i].dev_addr == dev_addr)
+		{
+			if (i == 0)
+			{
+				had_lun0 = true;
+			}
+
+			slots[i].dev_addr = 0;
+			slots[i].active = false;
+		}
+	}
 
 	if (inflight != NULL && inflight->dev_addr == dev_addr)
 	{
@@ -296,7 +380,7 @@ tuh_msc_umount_cb(uint8_t dev_addr)
 	kprintf("USB storage removed\n");
 
 	// vfs_umount() takes VFS locks: keep it out of the usb thread
-	if (msc_registered)
+	if (had_lun0 && msc_inited)
 	{
 		thread_kernel_create("usb-umount", msc_umount_thread, NULL);
 	}
