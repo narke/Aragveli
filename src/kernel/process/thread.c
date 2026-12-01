@@ -19,9 +19,13 @@
 #include "process.h"
 
 extern void enter_user_mode(uint32_t, uint32_t);
+extern volatile uint32_t g_pit_ticks;
 
 static TAILQ_HEAD(, thread) zombie_threads;
 static spinlock_t zombie_lock = SPINLOCK_INIT;
+
+static TAILQ_HEAD(, thread) sleepers = TAILQ_HEAD_INITIALIZER(sleepers);
+static spinlock_t sleeper_lock = SPINLOCK_INIT;
 
 static void
 thread_reap(void)
@@ -266,4 +270,65 @@ thread_exit(void)
 
 	/* Never returns: switches to the next ready thread. */
 	scheduler_switch_to_next(self);
+}
+
+void
+thread_sleep_ms(uint32_t msec)
+{
+	uint32_t ticks;
+	uint32_t flags;
+	thread_t *self;
+
+	if (msec == 0)
+	{
+		return;
+	}
+
+	/* PIT runs at 100 Hz (10 ms per tick); round up, at least one tick */
+	ticks = (msec + 9) / 10;
+
+	if (ticks == 0)
+	{
+		ticks = 1;
+	}
+
+	self = thread_get_current();
+	flags = spinlock_lock_irqsave(&sleeper_lock);
+	self->wake_tick = g_pit_ticks + ticks;
+	TAILQ_INSERT_TAIL(&sleepers, self, sleep_next);
+	sched_sleep(&sleeper_lock);
+	X86_IRQs_ENABLE(flags);
+}
+
+void
+thread_sleep_tick(void)
+{
+	TAILQ_HEAD(, thread) ready;
+	thread_t *t;
+	thread_t *tmp;
+	uint32_t flags;
+	uint32_t now = g_pit_ticks;
+
+	TAILQ_INIT(&ready);
+	flags = spinlock_lock_irqsave(&sleeper_lock);
+
+	for (t = TAILQ_FIRST(&sleepers); t != NULL; t = tmp)
+	{
+		tmp = TAILQ_NEXT(t, sleep_next);
+
+		if ((int32_t)(now - t->wake_tick) >= 0)
+		{
+			TAILQ_REMOVE(&sleepers, t, sleep_next);
+			TAILQ_INSERT_TAIL(&ready, t, sleep_next);
+		}
+	}
+
+	spinlock_unlock_irqrestore(&sleeper_lock, flags);
+
+	for (t = TAILQ_FIRST(&ready); t != NULL; t = tmp)
+	{
+		tmp = TAILQ_NEXT(t, sleep_next);
+		TAILQ_REMOVE(&ready, t, sleep_next);
+		scheduler_insert_thread(t);
+	}
 }

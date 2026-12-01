@@ -27,14 +27,10 @@ osal_task_get_current_handle(void)
 	return thread_get_current();
 }
 
-/* The scheduler has no timed sleep: spin on the PIT, IRQs must be enabled */
 static inline void
 osal_task_delay(uint32_t msec)
 {
-	uint32_t start = osal_time_millis();
-
-	while (osal_time_millis() - start < msec)
-		asm volatile("pause" ::: "memory");
+	thread_sleep_ms(msec);
 }
 
 /* Spinlock (shared between the USB ISR and threads, on any CPU) */

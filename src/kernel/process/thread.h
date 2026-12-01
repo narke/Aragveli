@@ -49,8 +49,10 @@ typedef struct thread
 	struct process  *process;
 	uint32_t        kernel_stack_top;
 	volatile uint32_t on_cpu;
+	uint32_t wake_tick;			/* PIT tick to wake a sleeper */
 	TAILQ_ENTRY(thread) next;		/* mutex/sem waitqueue */
 	TAILQ_ENTRY(thread) sched_next;		/* ready queue */
+	TAILQ_ENTRY(thread) sleep_next;		/* timed sleepers */
 	TAILQ_ENTRY(thread) zombie;
 } thread_t;
 
@@ -67,3 +69,5 @@ thread_t *thread_fork_create(const char *name, struct process *process,
 void thread_exit(void) __attribute__((noreturn));
 thread_t *thread_get_current(void);
 void threading_setup_cpu(void);
+void thread_sleep_ms(uint32_t msec);
+void thread_sleep_tick(void);
