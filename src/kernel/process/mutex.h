@@ -26,4 +26,5 @@ void mutex_init(mutex_t *mtx);
 mutex_t *mutex_create(void);
 void mutex_destroy(mutex_t *mtx);
 status_t mutex_lock(mutex_t *mtx);
+status_t mutex_trylock(mutex_t *mtx);
 status_t mutex_unlock(mutex_t *mtx);

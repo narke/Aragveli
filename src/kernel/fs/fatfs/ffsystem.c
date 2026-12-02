@@ -35,10 +35,24 @@ ff_mutex_delete(int vol)
 	(void)vol;
 }
 
+/* FF_FS_TIMEOUT is in PIT ticks (10 ms), the sleep granularity. */
 int
 ff_mutex_take(int vol)
 {
-	return mutex_lock(&ff_mutexes[vol]) == KERNEL_OK;
+	for (uint32_t waited = 0; ; waited++)
+	{
+		if (mutex_trylock(&ff_mutexes[vol]) == KERNEL_OK)
+		{
+			return 1;
+		}
+
+		if (waited >= FF_FS_TIMEOUT)
+		{
+			return 0;
+		}
+
+		thread_sleep_ms(10);
+	}
 }
 
 void

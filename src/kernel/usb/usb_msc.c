@@ -12,6 +12,17 @@
 #define MSC_SECTOR_SIZE    512
 #define MSC_BOUNCE_SECTORS 8
 #define MSC_MAX_LUNS       CFG_TUH_MSC_MAXLUN
+#define MSC_TIMEOUT_TICKS  500	/* 5 s at the 100 Hz PIT */
+#define SCSI_CMD_SYNCHRONIZE_CACHE_10 0x35
+
+extern volatile uint32_t g_pit_ticks;
+
+enum msc_op
+{
+	MSC_OP_READ,
+	MSC_OP_WRITE,
+	MSC_OP_SYNC,
+};
 
 struct msc_slot
 {
@@ -28,7 +39,8 @@ struct msc_request
 	uint8_t       lun;
 	uint32_t      lba;
 	uint16_t      count;
-	bool          write;
+	uint8_t       op;
+	uint32_t      deadline;	/* g_pit_ticks value */
 	volatile bool ok;
 };
 
@@ -39,7 +51,21 @@ static mutex_t *msc_lock;
 static mutex_t *msc_mount_lock;
 static semaphore_t *msc_done;
 static struct msc_request *volatile pending;
+static volatile uint32_t pending_deadline;
+/* Only the usb thread touches these. */
 static struct msc_request *inflight;
+static uintptr_t inflight_tag;
+static volatile uint32_t inflight_deadline;
+static volatile bool inflight_busy;
+static uintptr_t next_tag;
+
+static void msc_umount_thread(uint32_t arg);
+
+static bool
+msc_expired(uint32_t deadline)
+{
+	return (int32_t)(g_pit_ticks - deadline) >= 0;
+}
 
 static void
 msc_finish(struct msc_request *req, bool ok)
@@ -48,20 +74,42 @@ msc_finish(struct msc_request *req, bool ok)
 	semaphore_up(msc_done);
 }
 
+/*
+ * A timed-out transfer may still be using the bounce buffer, so every LUN of
+ * the device stops accepting I/O until it is plugged in again.
+ */
+static void
+msc_fail_device(uint8_t dev_addr)
+{
+	for (uint8_t i = 0; i < MSC_MAX_LUNS; i++)
+	{
+		if (slots[i].registered && slots[i].dev_addr == dev_addr)
+		{
+			slots[i].active = false;
+			slots[i].dev.media_gen++;
+		}
+	}
+}
+
 static bool
 msc_complete(uint8_t dev_addr, const tuh_msc_complete_data_t *cb_data)
 {
-	struct msc_request *req = (struct msc_request *)cb_data->user_arg;
+	struct msc_request *req = inflight;
 
 	(void)dev_addr;
 
-	if (req != inflight)
+	/* Late completion of a request that already timed out */
+	if (req == NULL || cb_data->user_arg != inflight_tag)
 	{
 		return true;
 	}
 
 	inflight = NULL;
-	msc_finish(req, cb_data->csw->status == MSC_CSW_STATUS_PASSED);
+	inflight_busy = false;
+
+	/* Devices without a write cache may reject SYNCHRONIZE CACHE. */
+	msc_finish(req, req->op == MSC_OP_SYNC
+			|| cb_data->csw->status == MSC_CSW_STATUS_PASSED);
 
 	return true;
 }
@@ -69,22 +117,72 @@ msc_complete(uint8_t dev_addr, const tuh_msc_complete_data_t *cb_data)
 bool
 usb_msc_pending(void)
 {
-	return pending != NULL;
+	return pending != NULL
+		|| (inflight_busy && msc_expired(inflight_deadline));
+}
+
+static bool
+msc_submit(struct msc_request *req, uintptr_t tag)
+{
+	msc_cbw_t cbw;
+
+	switch (req->op)
+	{
+		case MSC_OP_WRITE:
+			return tuh_msc_write10(req->dev_addr, req->lun, bounce,
+					req->lba, req->count, msc_complete, tag);
+		case MSC_OP_READ:
+			return tuh_msc_read10(req->dev_addr, req->lun, bounce,
+					req->lba, req->count, msc_complete, tag);
+		default:
+			memset(&cbw, 0, sizeof(cbw));
+			cbw.signature = MSC_CBW_SIGNATURE;
+			cbw.tag       = 0x54555342; /* "TUSB" */
+			cbw.lun       = req->lun;
+			cbw.cmd_len   = 10;
+			cbw.command[0] = SCSI_CMD_SYNCHRONIZE_CACHE_10;
+			return tuh_msc_scsi_command(req->dev_addr, &cbw, NULL,
+					msc_complete, tag);
+	}
 }
 
 /* Runs in the usb thread only, so TinyUSB is never entered concurrently */
 void
 usb_msc_service(void)
 {
-	struct msc_request *req = pending;
-	bool ok;
+	struct msc_request *req = inflight;
+
+	if (req != NULL && msc_expired(inflight_deadline))
+	{
+		kprintf("USB storage: request timed out\n");
+		inflight = NULL;
+		inflight_busy = false;
+		msc_fail_device(req->dev_addr);
+
+		/* The controller may still DMA into the old buffer: leak it. */
+		uint8_t *fresh = malloc(MSC_BOUNCE_SECTORS * MSC_SECTOR_SIZE);
+
+		if (fresh)
+		{
+			bounce = fresh;
+		}
+
+		if (slots[0].registered && slots[0].dev_addr == req->dev_addr)
+		{
+			thread_kernel_create("usb-umount", msc_umount_thread, NULL);
+		}
+
+		msc_finish(req, false);
+	}
+
+	req = pending;
 
 	if (req == NULL)
 	{
 		return;
 	}
 
-	if (!tuh_msc_mounted(req->dev_addr))
+	if (!tuh_msc_mounted(req->dev_addr) || msc_expired(pending_deadline))
 	{
 		pending = NULL;
 		msc_finish(req, false);
@@ -98,23 +196,28 @@ usb_msc_service(void)
 
 	pending = NULL;
 	inflight = req;
+	inflight_tag = ++next_tag;
+	inflight_deadline = g_pit_ticks + MSC_TIMEOUT_TICKS;
+	inflight_busy = true;
 
-	if (req->write)
-	{
-		ok = tuh_msc_write10(req->dev_addr, req->lun, bounce, req->lba,
-				req->count, msc_complete, (uintptr_t)req);
-	}
-	else
-	{
-		ok = tuh_msc_read10(req->dev_addr, req->lun, bounce, req->lba,
-				req->count, msc_complete, (uintptr_t)req);
-	}
-
-	if (!ok)
+	if (!msc_submit(req, inflight_tag))
 	{
 		inflight = NULL;
+		inflight_busy = false;
 		msc_finish(req, false);
 	}
+}
+
+/* Hands req to the usb thread and waits for its completion or timeout. */
+static bool
+msc_run(struct msc_request *req)
+{
+	req->ok = false;
+	pending_deadline = g_pit_ticks + MSC_TIMEOUT_TICKS;
+	pending = req;
+	usb_wakeup();
+	semaphore_down(msc_done);
+	return req->ok;
 }
 
 static status_t
@@ -136,7 +239,11 @@ msc_transfer(struct msc_slot *slot, uint32_t lba, uint8_t *dst,
 		uint16_t n = (uint16_t)(count < MSC_BOUNCE_SECTORS ? count : MSC_BOUNCE_SECTORS);
 		size_t len = n * MSC_SECTOR_SIZE;
 		struct msc_request req = {
-			slot->dev_addr, slot->lun, lba, n, write, false
+			.dev_addr = slot->dev_addr,
+			.lun      = slot->lun,
+			.lba      = lba,
+			.count    = n,
+			.op       = write ? MSC_OP_WRITE : MSC_OP_READ,
 		};
 
 		if (req.dev_addr == 0 || !slot->active)
@@ -150,11 +257,7 @@ msc_transfer(struct msc_slot *slot, uint32_t lba, uint8_t *dst,
 			memcpy(bounce, src, len);
 		}
 
-		pending = &req;
-		usb_wakeup();
-		semaphore_down(msc_done);
-
-		if (!req.ok)
+		if (!msc_run(&req))
 		{
 			status = -KERNEL_INTERNAL_FATAL_ERROR;
 			break;
@@ -190,6 +293,32 @@ msc_write(struct block_device *dev, uint32_t lba, const void *buf,
 		uint32_t count)
 {
 	return msc_transfer(dev->data, lba, NULL, buf, count, true);
+}
+
+static status_t
+msc_flush(struct block_device *dev)
+{
+	struct msc_slot *slot = dev->data;
+	status_t status = KERNEL_OK;
+	struct msc_request req = {
+		.lun = slot->lun,
+		.op  = MSC_OP_SYNC,
+	};
+
+	mutex_lock(msc_lock);
+	req.dev_addr = slot->dev_addr;
+
+	if (req.dev_addr == 0 || !slot->active)
+	{
+		status = -KERNEL_NO_SUCH_DEVICE;
+	}
+	else if (!msc_run(&req))
+	{
+		status = -KERNEL_INTERNAL_FATAL_ERROR;
+	}
+
+	mutex_unlock(msc_lock);
+	return status;
 }
 
 static bool
@@ -253,6 +382,12 @@ msc_mount_thread(uint32_t arg)
 	if (status == KERNEL_OK)
 	{
 		kprintf("usb0 mounted on /mnt/usb\n");
+	}
+	else if (status == -KERNEL_BUSY)
+	{
+		/* The stale volume fails all I/O: its medium generation changed. */
+		kprintf("mount usb0: previous /mnt/usb still in use, "
+				"unmount it first\n");
 	}
 	else
 	{
@@ -324,12 +459,15 @@ tuh_msc_mount_cb(uint8_t dev_addr)
 			slot->dev.sector_size = MSC_SECTOR_SIZE;
 			slot->dev.read  = msc_read;
 			slot->dev.write = msc_write;
+			slot->dev.flush = msc_flush;
 			slot->dev.data  = slot;
 			slot->lun = lun;
 			blockdev_register(&slot->dev);
 			slot->registered = true;
 		}
 
+		/* A FatFs volume still bound to the previous medium must not see this one. */
+		slot->dev.media_gen++;
 		slot->dev_addr = dev_addr;
 		slot->dev.sector_count = tuh_msc_get_block_count(dev_addr, lun);
 		slot->active = true;
@@ -357,7 +495,8 @@ tuh_msc_umount_cb(uint8_t dev_addr)
 
 	for (uint8_t i = 0; i < MSC_MAX_LUNS; i++)
 	{
-		if (slots[i].active && slots[i].dev_addr == dev_addr)
+		/* Also matches LUNs already failed by a timeout */
+		if (slots[i].registered && slots[i].dev_addr == dev_addr)
 		{
 			if (i == 0)
 			{
@@ -366,6 +505,7 @@ tuh_msc_umount_cb(uint8_t dev_addr)
 
 			slots[i].dev_addr = 0;
 			slots[i].active = false;
+			slots[i].dev.media_gen++;
 		}
 	}
 
@@ -374,6 +514,7 @@ tuh_msc_umount_cb(uint8_t dev_addr)
 		struct msc_request *req = inflight;
 
 		inflight = NULL;
+		inflight_busy = false;
 		msc_finish(req, false);
 	}
 

@@ -73,6 +73,23 @@ mutex_lock(mutex_t *mtx)
 }
 
 status_t
+mutex_trylock(mutex_t *mtx)
+{
+	thread_t *current_thread = thread_get_current();
+	status_t status = -KERNEL_BUSY;
+	uint32_t flags = spinlock_lock_irqsave(&mtx->lock);
+
+	if (mtx->owner == NULL)
+	{
+		mtx->owner = current_thread;
+		status = KERNEL_OK;
+	}
+
+	spinlock_unlock_irqrestore(&mtx->lock, flags);
+	return status;
+}
+
+status_t
 mutex_unlock(mutex_t *mtx)
 {
 	thread_t *next_owner;

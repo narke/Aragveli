@@ -107,6 +107,23 @@ pdrv_release(BYTE pdrv)
 	spinlock_unlock_irqrestore(&pdrv_lock, flags);
 }
 
+/*
+ * Unregisters the volume from FatFs, releasing all its file locks. Later
+ * operations fail until the VFS mount is removed.
+ */
+static void
+fatfs_invalidate(struct fatfs_mount *fm)
+{
+	int locked = ff_mutex_take(fm->pdrv);
+
+	f_mount(NULL, fm->drive, 0);
+
+	if (locked)
+	{
+		ff_mutex_give(fm->pdrv);
+	}
+}
+
 static status_t
 fatfs_child_path(const char *dir, const char *name, char *out, size_t size)
 {
@@ -128,6 +145,115 @@ fatfs_child_path(const char *dir, const char *name, char *out, size_t size)
 
 	strzcpy(out + len, name, size - len);
 	return KERNEL_OK;
+}
+
+/* Case-insensitive for ASCII, as FAT names are. */
+static bool
+fatfs_path_is_within(const char *path, const char *dir)
+{
+	size_t i;
+
+	for (i = 0; dir[i] != '\0'; i++)
+	{
+		char a = path[i];
+		char b = dir[i];
+
+		if (a >= 'A' && a <= 'Z')
+		{
+			a = (char)(a - 'A' + 'a');
+		}
+
+		if (b >= 'A' && b <= 'Z')
+		{
+			b = (char)(b - 'A' + 'a');
+		}
+
+		if (a != b)
+		{
+			return false;
+		}
+	}
+
+	return path[i] == '\0' || path[i] == '/';
+}
+
+/*
+ * Moves the file pointer to offset. A target past EOF is reached by writing
+ * zeros, so the gap never exposes stale cluster contents.
+ */
+static status_t
+fatfs_seek(FIL *fil, loff_t offset, bool extend)
+{
+	static const BYTE zeros[FF_MIN_SS];
+	FSIZE_t target = (FSIZE_t)offset;
+	FRESULT res;
+
+	if (offset < 0)
+	{
+		return -KERNEL_INVALID_VALUE;
+	}
+
+	if (fil->obj.fs->fs_type != FS_EXFAT && target > 0xFFFFFFFF)
+	{
+		return -KERNEL_INVALID_VALUE;
+	}
+
+	if (!extend || target <= f_size(fil))
+	{
+		res = f_lseek(fil, target);
+
+		if (res == FR_OK && f_tell(fil) != target && extend)
+		{
+			return -KERNEL_NO_MEMORY;
+		}
+
+		return fatfs_status(res);
+	}
+
+	res = f_lseek(fil, f_size(fil));
+
+	while (res == FR_OK && f_tell(fil) < target)
+	{
+		FSIZE_t gap = target - f_tell(fil);
+		UINT n = gap < sizeof(zeros) ? (UINT)gap : (UINT)sizeof(zeros);
+		UINT done = 0;
+
+		res = f_write(fil, zeros, n, &done);
+
+		/* A short count with FR_OK means the volume is full. */
+		if (res == FR_OK && done != n)
+		{
+			return -KERNEL_NO_MEMORY;
+		}
+	}
+
+	return fatfs_status(res);
+}
+
+/*
+ * FatFs keeps the file lock slot when closing fails, which would make the
+ * file busy until unmount: drop the whole volume instead.
+ */
+static FRESULT
+fatfs_close(struct vnode *vn, FIL *fil)
+{
+	struct fatfs_mount *fm = vn->mp->data;
+	FRESULT res = f_close(fil);
+
+	if (res == FR_OK)
+	{
+		return FR_OK;
+	}
+
+	if (f_close(fil) == FR_OK)
+	{
+		return res;
+	}
+
+	kprintf("fatfs: %s: close failed (%d), invalidating volume %s\n",
+			((struct fatfs_vnode *)vn->data)->path, res, fm->drive);
+	fatfs_invalidate(fm);
+	return res;
 }
 
 static struct vnode *
@@ -229,7 +355,7 @@ fatfs_vop_read(struct vnode *vn, void *buf, size_t len, loff_t offset) /* Flawfi
 			res = f_read(fil, buf, (UINT)len, &done);
 		}
 
-		f_close(fil);
+		fatfs_close(vn, fil);
 	}
 
 	free(fil);
@@ -242,38 +368,40 @@ fatfs_vop_write(struct vnode *vn, const void *buf, size_t len, loff_t offset)
 	struct fatfs_vnode *fv = vn->data;
 	FIL *fil = malloc(sizeof(FIL));
 	UINT done = 0;
-	FRESULT res;
+	status_t status;
 
 	if (!fil)
 	{
 		return -KERNEL_NO_MEMORY;
 	}
 
-	res = f_open(fil, fv->path, FA_WRITE | FA_OPEN_EXISTING);
+	status = fatfs_status(f_open(fil, fv->path,
+				FA_WRITE | FA_OPEN_EXISTING));
 
-	if (res == FR_OK)
+	if (status == KERNEL_OK)
 	{
-		res = f_lseek(fil, (FSIZE_t)offset);
+		status = fatfs_seek(fil, offset, true);
 
-		if (res == FR_OK)
+		if (status == KERNEL_OK)
 		{
-			res = f_write(fil, buf, (UINT)len, &done);
+			status = fatfs_status(f_write(fil, buf, (UINT)len,
+						&done));
 		}
 
 		vn->size = (loff_t)f_size(fil);
 
-		FRESULT close_res = f_close(fil);
+		status_t close_status = fatfs_status(fatfs_close(vn, fil));
 
-		if (res == FR_OK)
+		if (status == KERNEL_OK)
 		{
-			res = close_res;
+			status = close_status;
 		}
 	}
 
 	free(fil);
 
-	/* A short count with FR_OK means the volume is full. */
-	return res == FR_OK ? (ssize_t)done : fatfs_status(res);
+	/* A short count with KERNEL_OK means the volume is full. */
+	return status == KERNEL_OK ? (ssize_t)done : status;
 }
 
 static int
@@ -362,7 +490,7 @@ fatfs_vop_create(struct vnode *dir, const char *name, vfs_node_type_t type)
 	{
 		res = f_mkdir(path);
 	}
-	else
+	else if (type == VFS_NODE_REGULAR_FILE)
 	{
 		fil = malloc(sizeof(FIL));
 		res = fil ? f_open(fil, path, FA_CREATE_NEW | FA_WRITE)
@@ -370,8 +498,13 @@ fatfs_vop_create(struct vnode *dir, const char *name, vfs_node_type_t type)
 
 		if (res == FR_OK)
 		{
-			res = f_close(fil);
+			res = fatfs_close(dir, fil);
 		}
+	}
+	else
+	{
+		status = -KERNEL_OPERATION_NOT_SUPPORTED;
+		goto out;
 	}
 
 	status = fatfs_status(res);
@@ -456,6 +589,13 @@ fatfs_vop_rename(struct vnode *old_dir, const char *old_name,
 					new_path, PATH_MAX);
 		}
 
+		/* FatFs does not stop a directory moving into its own subtree. */
+		if (status == KERNEL_OK
+			&& fatfs_path_is_within(new_path, old_path))
+		{
+			status = -KERNEL_INVALID_VALUE;
+		}
+
 		if (status == KERNEL_OK)
 		{
 			status = fatfs_status(f_rename(old_path, new_path));
@@ -471,32 +611,40 @@ static status_t
 fatfs_vop_truncate(struct vnode *vn, loff_t size)
 {
 	struct fatfs_vnode *fv = vn->data;
-	FIL *fil = malloc(sizeof(FIL));
-	FRESULT res;
+	FIL *fil;
+	status_t status;
+
+	if (size < 0)
+	{
+		return -KERNEL_INVALID_VALUE;
+	}
+
+	fil = malloc(sizeof(FIL));
 
 	if (!fil)
 	{
 		return -KERNEL_NO_MEMORY;
 	}
 
-	res = f_open(fil, fv->path, FA_WRITE | FA_OPEN_EXISTING);
+	status = fatfs_status(f_open(fil, fv->path,
+				FA_WRITE | FA_OPEN_EXISTING));
 
-	if (res == FR_OK)
+	if (status == KERNEL_OK)
 	{
-		res = f_lseek(fil, (FSIZE_t)size);
+		status = fatfs_seek(fil, size, true);
 
-		if (res == FR_OK)
-			res = f_truncate(fil);
+		if (status == KERNEL_OK)
+			status = fatfs_status(f_truncate(fil));
 
 		vn->size = (loff_t)f_size(fil);
 
-		FRESULT close_res = f_close(fil);
-		if (res == FR_OK)
-			res = close_res;
+		status_t close_status = fatfs_status(fatfs_close(vn, fil));
+		if (status == KERNEL_OK)
+			status = close_status;
 	}
 
 	free(fil);
-	return fatfs_status(res);
+	return status;
 }
 
 static status_t
@@ -560,6 +708,12 @@ fatfs_vfs_mount(struct mountpoint *mp, const char *source, const char *args)
 		return -KERNEL_NO_SUCH_DEVICE;
 	}
 
+	/* FatFs is built for FF_MIN_SS == FF_MAX_SS and never asks the device. */
+	if (dev->sector_size != FF_MAX_SS)
+	{
+		return -KERNEL_OPERATION_NOT_SUPPORTED;
+	}
+
 	fm = malloc(sizeof(struct fatfs_mount));
 
 	if (!fm)
@@ -594,13 +748,14 @@ fatfs_vfs_mount(struct mountpoint *mp, const char *source, const char *args)
 
 		if (!mp->root)
 		{
-			f_mount(NULL, fm->drive, 0);
 			res = FR_NOT_ENOUGH_CORE;
 		}
 	}
 
 	if (res != FR_OK)
 	{
+		/* f_mount() registers fm->fs even when probing the volume fails. */
+		f_mount(NULL, fm->drive, 0);
 		diskio_bind(fm->pdrv, NULL);
 		pdrv_release(fm->pdrv);
 		free(fm);
