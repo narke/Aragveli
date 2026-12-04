@@ -19,6 +19,7 @@ void *memmove(void *dst, const void *src, size_t size);
 char *strzcpy(char *dst, const char *src, size_t len);
 size_t strlen(const char *s); /* Flawfinder: ignore */
 size_t strnlen(const char *s, size_t max_length);
+int strcmp(const char *s1, const char *s2);
 int strncmp(const char *s1, const char *s2, size_t n);
 char *strncpy(char *dst, const char *src, size_t n); /* Flawfinder: ignore */
 char *strchr(const char *s, int c);
