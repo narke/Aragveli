@@ -37,6 +37,8 @@
 #define RX_ERR 0x02
 #define TX_OK 0x04
 #define TX_ERR 0x08
+#define RX_OVERFLOW 0x10      /* RxBufOvw: ring full */
+#define RX_FIFO_OVERFLOW 0x40 /* RxFIFOOvw */
 #define TX_STATUS 0x10
 #define TX_ADDRESS 0x20
 #define TX_BUFFER_SIZE 1536
@@ -69,6 +71,13 @@
 #define RX_BROADCAST 0x2000
 #define RX_PHYSICAL 0x4000
 #define RX_MULTICAST 0x8000
+#define RX_ERROR_BITS (RX_BAD_SYMBOL | RX_RUNT | RX_TOO_LONG | RX_CRC_ERR | RX_BAD_ALIGN)
+
+/* Header length while the card is still DMA-ing the frame */
+#define RX_EARLY_PENDING 0xfff0
+
+/* Bound on CMD register polls in the receiver on/off handshake */
+#define RX_HANDSHAKE_POLLS 1000
 
 #define NB_TX_DESCRIPTORS 4
 #define TX_TIMEOUT_MS 100
@@ -88,11 +97,76 @@ static semaphore_t *tx_free;		/* free TX descriptors */
 static uint32_t tx_dirty_idx;		/* oldest descriptor still owned by the card */
 static uint32_t tx_in_flight;		/* under tx_lock */
 static void (*rx_notify)(void);
+static uint32_t rx_resets;
+#ifdef CONFIG_SELFTEST
+static volatile bool rx_reset_requested;
+#endif
 
+
+/* Wait (bounded) until the CMD bits in mask read back as value. */
+static bool
+cmd_wait(uint8_t mask, uint8_t value)
+{
+	for (int i = 0; i < RX_HANDSHAKE_POLLS; i++)
+	{
+		if ((in8(rtl8139_device.io_base + CMD) & mask) == value)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Restart the receiver on an empty ring, as Linux 8139too's rtl8139_rx_err()
+ * does. TE stays set, so transmission is not disturbed.
+ * Only the rx thread (rtl8139_receive's caller) may call this.
+ */
+static void
+rtl8139_rx_reset(uint32_t bad_status, uint32_t bad_size)
+{
+	uint16_t io = rtl8139_device.io_base;
+	bool ok;
+
+	rx_resets++;
+
+	out8(io + CMD, CMD_TE);
+	ok = cmd_wait(CMD_RE, 0);
+
+	out8(io + CMD, CMD_RE | CMD_TE);
+	ok = cmd_wait(CMD_RE | CMD_TE, CMD_RE | CMD_TE) && ok;
+
+	out32(io + RCR, RCR_CONFIG);
+	out32(io + RX_BUF, VA2PA(rtl8139_device.rx_buffer));
+	rtl8139_device.rx_buffer_idx = 0;
+	out16(io + RX_BUF_PTR, (uint16_t)(0 - 0x10));
+
+	kprintf("RTL8139: RX reset #%u (status 0x%x, size %u)%s\n",
+		(unsigned int)rx_resets, (unsigned int)bad_status,
+		(unsigned int)bad_size, ok ? "" : ", handshake timed out");
+}
+
+#ifdef CONFIG_SELFTEST
+void
+rtl8139_rx_reset_selftest(void)
+{
+	rx_reset_requested = true;
+}
+#endif
 
 void
 rtl8139_receive(rtl8139_rx_handler_t deliver)
 {
+#ifdef CONFIG_SELFTEST
+	if (rx_reset_requested)
+	{
+		rx_reset_requested = false;
+		rtl8139_rx_reset(0, 0);
+		return;
+	}
+#endif
+
 	while ((in8(rtl8139_device.io_base + CMD) & CMD_NOT_EMPTY) == 0)
 	{
 		uint32_t offset = rtl8139_device.rx_buffer_idx;
@@ -100,12 +174,18 @@ rtl8139_receive(rtl8139_rx_handler_t deliver)
 		uint32_t rx_size = rx_status >> 16;
 		rx_status &= 0xFFFF;
 
-		if ((rx_status & (RX_BAD_SYMBOL | RX_RUNT | RX_TOO_LONG |
-			RX_CRC_ERR | RX_BAD_ALIGN)) ||
+		// Still being written: the frame's own RX_OK interrupt follows.
+		if (rx_size == RX_EARLY_PENDING)
+		{
+			return;
+		}
+
+		if (!(rx_status & RX_STATUS_OK) ||
+			(rx_status & RX_ERROR_BITS) ||
 			(rx_size < ETH_MIN_LENGTH) ||
 			(rx_size > ETH_FRAME_LEGTH + 4)) // 4-byte checksum
 		{
-			kprintf("RTL8139 packet error.\n");
+			rtl8139_rx_reset(rx_status, rx_size);
 			return;
 		}
 
@@ -176,7 +256,9 @@ packet_handler(int number)
 	// Acknowledge
 	out16(rtl8139_device.io_base + ISR, status);
 
-	if (status & (RX_OK | RX_ERR))
+	// Draining the ring (moving CAPR) is also how the card recovers from
+	// an overflow.
+	if (status & (RX_OK | RX_ERR | RX_OVERFLOW | RX_FIFO_OVERFLOW))
 	{
 		if (rx_notify != NULL)
 		{
@@ -355,7 +437,8 @@ rtl8139_setup(void)
 	}
 
 	// 6. Set IMR + ISR, enable some interrupts
-	out16(rtl8139_device.io_base + IMR, RX_OK | RX_ERR | TX_OK | TX_ERR);
+	out16(rtl8139_device.io_base + IMR, RX_OK | RX_ERR | TX_OK | TX_ERR
+			| RX_OVERFLOW | RX_FIFO_OVERFLOW);
 
 	// 7. Set RCR (Receive Configuration Register)
 	out32(rtl8139_device.io_base + RCR, RCR_CONFIG);

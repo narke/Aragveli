@@ -32,3 +32,8 @@ void rtl8139_setup(void);
 ssize_t send_packet(const void *data, size_t length);
 void rtl8139_receive(rtl8139_rx_handler_t deliver);
 void rtl8139_set_rx_notify(void (*notify)(void));
+
+#ifdef CONFIG_SELFTEST
+/* Ask the next rtl8139_receive() call to reset the receiver. */
+void rtl8139_rx_reset_selftest(void);
+#endif

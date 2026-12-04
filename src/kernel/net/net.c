@@ -42,6 +42,22 @@ status_changed(struct netif *netif)
 	kprintf(" gw %s\n", ip4addr_ntoa(netif_ip4_gw(netif)));
 }
 
+#ifdef CONFIG_SELFTEST
+/* Exercise the RX recovery path under traffic: TCP must ride through it. */
+static void
+rx_reset_stress(uint32_t arg)
+{
+	(void)arg;
+
+	for (;;)
+	{
+		thread_sleep_ms(500);
+		rtl8139_rx_reset_selftest();
+		net_wakeup();
+	}
+}
+#endif
+
 static void
 tcpip_ready(void *arg)
 {
@@ -104,6 +120,7 @@ net_init_thread(uint32_t arg)
 
 #ifdef CONFIG_SELFTEST
 	echo_server_start();
+	thread_kernel_create("rx-reset-stress", rx_reset_stress, NULL);
 #endif
 }
 
