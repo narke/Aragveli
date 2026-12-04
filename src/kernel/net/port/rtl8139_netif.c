@@ -24,6 +24,7 @@ input(const uint8_t *frame, size_t length)
 	}
 }
 
+/* Runs with the tcpip core lock held, which also serializes frame[]. */
 static err_t
 linkoutput(struct netif *netif, struct pbuf *p)
 {
@@ -32,9 +33,9 @@ linkoutput(struct netif *netif, struct pbuf *p)
 
 	(void)netif;
 
-	while (send_packet(frame, length) < 0)
+	if (send_packet(frame, length) < 0)
 	{
-		asm volatile("pause");
+		return ERR_IF;
 	}
 
 	return ERR_OK;

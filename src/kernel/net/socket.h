@@ -1,0 +1,50 @@
+#pragma once
+
+#include <lib/types.h>
+
+struct ksock;
+struct process;
+struct syscall_frame;
+
+/* SYS_NET opcodes (ebx); ecx points to a uint32_t argument array. */
+#define NET_SOCKET	0	/* domain, type, protocol */
+#define NET_BIND	1	/* fd, addr, addrlen */
+#define NET_LISTEN	2	/* fd, backlog */
+#define NET_ACCEPT	3	/* fd, addr, &addrlen */
+#define NET_CONNECT	4	/* fd, addr, addrlen */
+#define NET_SEND	5	/* fd, buf, len, flags */
+#define NET_RECV	6	/* fd, buf, len, flags */
+#define NET_SENDTO	7	/* fd, buf, len, flags, addr, addrlen */
+#define NET_RECVFROM	8	/* fd, buf, len, flags, addr, &addrlen */
+#define NET_SHUTDOWN	9	/* fd, how */
+#define NET_SETSOCKOPT	10	/* fd, level, name, val, len */
+#define NET_GETSOCKOPT	11	/* fd, level, name, val, &len */
+#define NET_GETSOCKNAME	12	/* fd, addr, &addrlen */
+#define NET_GETPEERNAME	13	/* fd, addr, &addrlen */
+#define NET_POLL	14	/* fds, nfds, timeout_ms */
+#define NET_GETHOSTBYNAME 15	/* name, &ipv4 (network order) */
+#define NET_IFCONFIG	16	/* struct net_ifconfig * */
+#define NET_FCNTL	17	/* fd, cmd, val */
+
+#define NET_MAX_ARGS	6
+
+struct net_ifconfig
+{
+	uint32_t ip;		/* network byte order */
+	uint32_t netmask;
+	uint32_t gateway;
+	uint8_t  mac[6];
+	uint8_t  up;
+	uint8_t  link_up;
+};
+
+void ksock_ref(struct ksock *sock);
+void ksock_put(struct ksock *sock);
+
+/* Socket side of read()/write() on a socket fd; return -errno on failure. */
+ssize_t ksock_read(struct process *p, struct ksock *sock, uint32_t ubuf,
+		   size_t len);
+ssize_t ksock_write(struct process *p, struct ksock *sock, uint32_t ubuf,
+		    size_t len);
+
+uint32_t sys_net(struct syscall_frame *frame);

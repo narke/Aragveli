@@ -19,3 +19,4 @@ int printf(const char *, ...) /* Flawfinder: ignore */
 int vsnprintf(char *, size_t, const char *, va_list) /* Flawfinder: ignore */
 	__attribute__((__format__(__printf__, 3, 0)));
 int read(int fd, void *buf, size_t len); /* Flawfinder: ignore */
+int write(int fd, const void *buf, size_t len);

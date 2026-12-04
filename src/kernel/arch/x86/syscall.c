@@ -16,9 +16,12 @@
 #include <drivers/pci.h>
 #include <drivers/ps2_keyboard.h>
 #include <fs/commands.h>
+#include <net/socket.h>
 #include "idt.h"
+#include "irq.h"
 #include "paging.h"
 #include "acpi.h"
+#include "uaccess.h"
 #include "syscall.h"
 
 #define SYSCALL_INTERRUPT 0x80
@@ -33,114 +36,6 @@
 // A system call handler receives the saved user frame and returns a value
 // that is written back into the user's eax.
 typedef uint32_t (*syscall_t)(struct syscall_frame *frame);
-
-static int
-copy_user_byte(uint32_t pd, uint32_t uaddr, uint8_t *out)
-{
-	uint32_t frame;
-
-	if (uaddr >= KERNEL_VIRTUAL_BASE)
-		return -1;
-
-	frame = page_lookup(pd, uaddr);
-	if (!frame)
-		return -1;
-
-	*out = *((uint8_t *)PA2VA(frame) + (uaddr & PAGE_MASK));
-	return 0;
-}
-
-static int
-write_user_byte(uint32_t pd, uint32_t uaddr, uint8_t value)
-{
-	uint32_t frame;
-
-	if (uaddr >= KERNEL_VIRTUAL_BASE)
-		return -1;
-
-	frame = page_lookup(pd, uaddr);
-	if (!frame)
-		return -1;
-
-	*((uint8_t *)PA2VA(frame) + (uaddr & PAGE_MASK)) = value;
-	return 0;
-}
-
-static int
-copy_user_string(uint32_t pd, uint32_t uaddr, char *dst, size_t maxlen)
-{
-	size_t i;
-
-	if (!uaddr || !dst || maxlen == 0)
-		return -1;
-
-	for (i = 0; i < maxlen; i++)
-	{
-		uint8_t b;
-
-		if (copy_user_byte(pd, uaddr + i, &b) != 0)
-			return -1;
-
-		dst[i] = (char)b;
-		if (b == '\0')
-			return 0;
-	}
-
-	return -1;	/* not NUL-terminated within maxlen */
-}
-
-static int
-copy_user_u32(uint32_t pd, uint32_t uaddr, uint32_t *out)
-{
-	uint32_t value = 0;
-
-	for (size_t i = 0; i < sizeof(uint32_t); i++)
-	{
-		uint8_t b;
-
-		if (copy_user_byte(pd, uaddr + i, &b) != 0)
-			return -1;
-
-		value |= (uint32_t)b << (i * 8);
-	}
-
-	*out = value;
-	return 0;
-}
-
-static int
-write_user_u32(uint32_t pd, uint32_t uaddr, uint32_t value)
-{
-	for (size_t i = 0; i < sizeof(uint32_t); i++)
-	{
-		if (write_user_byte(pd, uaddr + i,
-				    (uint8_t)(value >> (i * 8))) != 0)
-			return -1;
-	}
-
-	return 0;
-}
-
-static int
-copy_to_user(uint32_t pd, uint32_t user_address, const void *src, size_t length)
-{
-	const uint8_t *p = (const uint8_t *)src;
-
-	if (!src || length == 0)
-	{
-		return -1;
-	}
-
-	for (size_t i = 0; i < length; i++)
-	{
-		if (write_user_byte(pd, user_address + i, p[i]) != 0)
-		{
-			return -1;
-		}
-	}
-
-	return 0;
-}
 
 static uint32_t
 sys_exit(struct syscall_frame *frame)
@@ -159,12 +54,17 @@ sys_write(struct syscall_frame *frame)
 	uint32_t buf = frame->ecx;
 	uint32_t len = frame->edx;
 	uint32_t i;
+	struct fd *f;
 
 	if (!p)
 		return (uint32_t)-1;
 
-	if (fd < 0 || fd >= PROC_NFDS || p->fds[fd] != FD_CONSOLE)
+	f = fd_get(p, fd);
+	if (!f)
 		return (uint32_t)-1;
+
+	if (f->type == FD_SOCKET)
+		return (uint32_t)ksock_write(p, f->sock, buf, len);
 
 	if (len == 0)
 		return 0;
@@ -193,15 +93,22 @@ sys_read(struct syscall_frame *frame)
 	uint32_t buf = frame->ecx;
 	uint32_t len = frame->edx;
 	uint32_t i;
+	struct fd *f;
 
 	if (!p)
 	{
 		return (uint32_t)-1;
 	}
 
-	if (fd < 0 || fd >= PROC_NFDS || p->fds[fd] != FD_CONSOLE)
+	f = fd_get(p, fd);
+	if (!f)
 	{
 		return (uint32_t)-1;
+	}
+
+	if (f->type == FD_SOCKET)
+	{
+		return (uint32_t)ksock_read(p, f->sock, buf, len);
 	}
 
 	if (len == 0)
@@ -227,6 +134,27 @@ sys_read(struct syscall_frame *frame)
 	}
 
 	return len;
+}
+
+static uint32_t
+sys_close(struct syscall_frame *frame)
+{
+	process_t *p = thread_get_current()->process;
+	uint32_t flags;
+	int ret;
+
+	if (!p)
+	{
+		return (uint32_t)-1;
+	}
+
+	/* Closing the last socket reference may block in lwip_close(). */
+	X86_IRQs_DISABLE(flags);
+	asm volatile("sti" ::: "memory");
+	ret = fd_close(p, (int)frame->ebx);
+	X86_IRQs_ENABLE(flags);
+
+	return (uint32_t)ret;
 }
 
 static uint32_t
@@ -547,6 +475,8 @@ static syscall_t syscall_table[] = {
 	[SYS_HALT]   = sys_halt,
 	[SYS_REBOOT] = sys_reboot,
 	[SYS_PCI]    = sys_pci,
+	[SYS_NET]    = sys_net,
+	[SYS_CLOSE]  = sys_close,
 };
 
 #define SYSCALL_COUNT (sizeof(syscall_table) / sizeof(syscall_table[0]))

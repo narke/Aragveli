@@ -17,6 +17,7 @@
 #include <arch/x86/acpi.h>
 #include <arch/x86/idt.h>
 #include <arch/x86/ioapic.h>
+#include <process/semaphore.h>
 
 #include "rtl8139.h"
 #include "pci.h"
@@ -70,6 +71,7 @@
 #define RX_MULTICAST 0x8000
 
 #define NB_TX_DESCRIPTORS 4
+#define TX_TIMEOUT_MS 100
 
 #define ETH_MIN_LENGTH 60
 #define ETH_FRAME_LEGTH 1514
@@ -82,6 +84,9 @@
 pci_device_t  pci_rtl8139_device;
 rtl8139_dev_t rtl8139_device;
 static spinlock_t tx_lock = SPINLOCK_INIT;
+static semaphore_t *tx_free;		/* free TX descriptors */
+static uint32_t tx_dirty_idx;		/* oldest descriptor still owned by the card */
+static uint32_t tx_in_flight;		/* under tx_lock */
 static void (*rx_notify)(void);
 
 
@@ -119,14 +124,44 @@ rtl8139_set_rx_notify(void (*notify)(void))
 	rx_notify = notify;
 }
 
+/*
+ * Return descriptors the card has handed back (OWN set) to the free pool.
+ * Called from the TX interrupt, and from send_packet() as a recovery path
+ * should an interrupt ever be lost.
+ */
+static void
+tx_reap(void)
+{
+	uint32_t reclaimed = 0;
+	uint32_t flags = spinlock_lock_irqsave(&tx_lock);
+
+	while (tx_in_flight > 0)
+	{
+		uint32_t status = in32((uint16_t)(rtl8139_device.io_base
+				+ TX_STATUS + tx_dirty_idx * 4));
+
+		if (!(status & TX_HOST_OWNS))
+		{
+			break;
+		}
+
+		tx_dirty_idx = (tx_dirty_idx + 1) % NB_TX_DESCRIPTORS;
+		tx_in_flight--;
+		reclaimed++;
+	}
+
+	spinlock_unlock_irqrestore(&tx_lock, flags);
+
+	while (reclaimed--)
+	{
+		semaphore_up(tx_free);
+	}
+}
+
 static void
 handle_tx(void)
 {
-	for (int i = 0; i < NB_TX_DESCRIPTORS; i++)
-	{
-		// Read the status of every descriptor when a Tx interrupt occurs
-		in32((uint16_t)(rtl8139_device.io_base + TX_STATUS + (i * 4)));
-	}
+	tx_reap();
 }
 
 static void
@@ -179,50 +214,59 @@ read_mac_address(void)
 			rtl8139_device.mac_addr[5]);
 }
 
+/*
+ * Blocks (never spins) until a TX descriptor is free, so it must be called
+ * from thread context.
+ */
 ssize_t
 send_packet(const void *data, size_t length)
 {
-	uint32_t flags = spinlock_lock_irqsave(&tx_lock);
-	bool is_available = false;
+	uint32_t flags;
+	uint8_t *buffer;
 
-	if (in32((uint16_t)(rtl8139_device.io_base + TX_STATUS + (rtl8139_device.tx_buffer_idx * 4))) & TX_HOST_OWNS)
+	if (tx_free == NULL || length > TX_BUFFER_SIZE)
 	{
-		// A free buffer was found.
-
-		// Copy data to TX buffer.
-		memcpy_s(rtl8139_device.tx_buffer + (TX_BUFFER_SIZE * rtl8139_device.tx_buffer_idx),
-			length,
-			data,
-			length);
-
-		// Padding
-		while (length < ETH_MIN_LENGTH)
-		{
-			(rtl8139_device.tx_buffer + (TX_BUFFER_SIZE * rtl8139_device.tx_buffer_idx))[length++] = '\0';
-		}
-
-		// Move TX buffer's content to the internal transmission FIFO
-		// and then to PCI bus.
-		out32((uint16_t)(rtl8139_device.io_base + TX_STATUS + rtl8139_device.tx_buffer_idx * 4),
-				((TX_FIFO_THRESHOLD << 11) & 0x003F0000) | length);
-
-		// Select a new descriptor for future transmission.
-		rtl8139_device.tx_buffer_idx = (rtl8139_device.tx_buffer_idx + 1) % NB_TX_DESCRIPTORS;
-
-		is_available = true;
+		return -1;
 	}
+
+	if (semaphore_down_timeout(tx_free, TX_TIMEOUT_MS) != 0)
+	{
+		tx_reap();
+
+		if (!semaphore_trydown(tx_free))
+		{
+			kprintf("RTL8139: TX timeout, frame dropped.\n");
+			return -1;
+		}
+	}
+
+	flags = spinlock_lock_irqsave(&tx_lock);
+
+	// The free descriptor is always the one after the in-flight ones.
+	buffer = rtl8139_device.tx_buffer
+		+ (TX_BUFFER_SIZE * rtl8139_device.tx_buffer_idx);
+
+	memcpy_s(buffer, TX_BUFFER_SIZE, data, length);
+
+	// Padding
+	while (length < ETH_MIN_LENGTH)
+	{
+		buffer[length++] = '\0';
+	}
+
+	tx_in_flight++;
+
+	// Move TX buffer's content to the internal transmission FIFO
+	// and then to PCI bus.
+	out32((uint16_t)(rtl8139_device.io_base + TX_STATUS + rtl8139_device.tx_buffer_idx * 4),
+			((TX_FIFO_THRESHOLD << 11) & 0x003F0000) | length);
+
+	// Select a new descriptor for future transmission.
+	rtl8139_device.tx_buffer_idx = (rtl8139_device.tx_buffer_idx + 1) % NB_TX_DESCRIPTORS;
 
 	spinlock_unlock_irqrestore(&tx_lock, flags);
 
-	if (is_available)
-	{
-		return (ssize_t)length;
-	}
-	else
-	{
-		// No available buffer!
-		return -1;
-	}
+	return (ssize_t)length;
 }
 
 void
@@ -244,6 +288,8 @@ rtl8139_setup(void)
 
 	// Set current TSAD
 	rtl8139_device.tx_buffer_idx = 0;
+	tx_dirty_idx = 0;
+	tx_in_flight = 0;
 
 	// 2. Get the I/O base address
 	uint32_t io_base = pci_config_read_dword(
@@ -295,6 +341,17 @@ rtl8139_setup(void)
 	{
 		out32((uint16_t)(rtl8139_device.io_base + TX_ADDRESS + (i * 4)),
 				VA2PA(rtl8139_device.tx_buffer + (TX_BUFFER_SIZE * i)));
+	}
+
+	tx_free = semaphore_create(NB_TX_DESCRIPTORS);
+
+	if (!tx_free)
+	{
+		free(rtl8139_device.tx_buffer);
+		free(rtl8139_device.rx_buffer);
+		rtl8139_device.tx_buffer = NULL;
+		rtl8139_device.rx_buffer = NULL;
+		return;
 	}
 
 	// 6. Set IMR + ISR, enable some interrupts

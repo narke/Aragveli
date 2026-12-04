@@ -9,7 +9,8 @@ LWIP_DIR      = net/lwip/src
 LWIP_INCLUDES = -isystem $(PWD)/net/port/include -isystem $(PWD)/$(LWIP_DIR)/include
 CFLAGS  = -Wall -Wextra -Wconversion -Wsign-conversion -Wformat-security \
 	  -m32 -Wa,--32 -nostdlib -nostdinc \
-	  -ffreestanding -Wimplicit-fallthrough=0 -I$(PWD) $(LWIP_INCLUDES)
+	  -ffreestanding -Wimplicit-fallthrough=0 -I$(PWD) $(LWIP_INCLUDES) \
+	  $(EXTRA_CFLAGS)
 LDFLAGS = --warn-common -melf_i386 --strip-all
 
 BOOTLOADER_PATH = arch/x86-pc/bootstrap
@@ -32,6 +33,7 @@ C_SOURCES=$(shell find . -name "*.c" -not -path "./net/lwip/*" \
 
 LWIP_SOURCES = $(wildcard $(LWIP_DIR)/core/*.c) \
                $(wildcard $(LWIP_DIR)/core/ipv4/*.c) \
+               $(wildcard $(LWIP_DIR)/api/*.c) \
                $(LWIP_DIR)/netif/ethernet.c
 OBJECTS=$(ASM_SOURCES:.asm=.o) $(C_SOURCES:.c=.o)
 OBJECTS += $(LWIP_SOURCES:.c=.o)

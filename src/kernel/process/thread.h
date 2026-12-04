@@ -9,6 +9,7 @@
 
 #include <lib/queue.h>
 #include <lib/types.h>
+#include <lib/c/stdbool.h>
 #include <arch/x86/cpu-context.h>
 #include <memory/frame.h>
 
@@ -50,6 +51,11 @@ typedef struct thread
 	uint32_t        kernel_stack_top;
 	volatile uint32_t on_cpu;
 	uint32_t wake_tick;			/* PIT tick to wake a sleeper */
+	struct semaphore *wait_sem;		/* set during a timed down */
+	bool on_waitqueue;			/* under wait_sem->lock */
+	bool on_sleepers;			/* under sleeper_lock */
+	bool timed_out;
+	int lwip_errno;
 	TAILQ_ENTRY(thread) next;		/* mutex/sem waitqueue */
 	TAILQ_ENTRY(thread) sched_next;		/* ready queue */
 	TAILQ_ENTRY(thread) sleep_next;		/* timed sleepers */
@@ -71,3 +77,8 @@ thread_t *thread_get_current(void);
 void threading_setup_cpu(void);
 void thread_sleep_ms(uint32_t msec);
 void thread_sleep_tick(void);
+uint32_t thread_ms_to_ticks(uint32_t msec);
+
+/* Caller holds t->wait_sem->lock with IRQs off (lock order: sem, sleepers). */
+void thread_sleeper_add(thread_t *t, uint32_t ticks);
+void thread_sleeper_remove(thread_t *t);

@@ -19,7 +19,9 @@
 #define SYS_FS		6
 #define SYS_HALT	7
 #define SYS_REBOOT	8
-#define SYS_PCI	9
+#define SYS_PCI		9
+#define SYS_NET		10	/* opcodes in net/socket.h */
+#define SYS_CLOSE	11
 
 // SYS_FS opcodes (ebx)
 #define FS_LS		0

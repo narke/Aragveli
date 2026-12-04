@@ -1,0 +1,182 @@
+/*
+ * Copyright (c) 2026 Konstantin Tcholokachvili.
+ * All rights reserved.
+ * Use of this source code is governed by a MIT license that can be
+ * found in the LICENSE file.
+ *
+ * BSD sockets. Layouts and constants match the kernel's lwIP (BSD-style
+ * sockaddr with a length byte, lwIP option/flag values).
+ */
+
+#pragma once
+
+#include "stdint.h"
+
+typedef uint32_t size_t;
+typedef int32_t  ssize_t;
+typedef uint32_t socklen_t;
+typedef uint8_t  sa_family_t;
+typedef uint16_t in_port_t;
+typedef uint32_t in_addr_t;
+
+struct in_addr
+{
+	in_addr_t s_addr;	/* network byte order */
+};
+
+struct sockaddr
+{
+	uint8_t     sa_len;
+	sa_family_t sa_family;
+	char        sa_data[14];
+};
+
+struct sockaddr_in
+{
+	uint8_t        sin_len;
+	sa_family_t    sin_family;
+	in_port_t      sin_port;	/* network byte order */
+	struct in_addr sin_addr;
+	char           sin_zero[8];
+};
+
+struct timeval
+{
+	long tv_sec;
+	long tv_usec;
+};
+
+struct pollfd
+{
+	int   fd;
+	short events;
+	short revents;
+};
+
+typedef unsigned int nfds_t;
+
+struct net_ifconfig
+{
+	uint32_t ip;		/* network byte order */
+	uint32_t netmask;
+	uint32_t gateway;
+	uint8_t  mac[6];
+	uint8_t  up;
+	uint8_t  link_up;
+};
+
+#define AF_UNSPEC	0
+#define AF_INET		2
+#define PF_INET		AF_INET
+
+#define SOCK_STREAM	1
+#define SOCK_DGRAM	2
+#define SOCK_RAW	3
+
+#define IPPROTO_IP	0
+#define IPPROTO_ICMP	1
+#define IPPROTO_TCP	6
+#define IPPROTO_UDP	17
+
+#define INADDR_ANY		((in_addr_t)0x00000000UL)
+#define INADDR_BROADCAST	((in_addr_t)0xffffffffUL)
+#define INADDR_NONE		((in_addr_t)0xffffffffUL)
+#define INADDR_LOOPBACK		((in_addr_t)0x7f000001UL)
+
+#define SOL_SOCKET	0xfff
+#define SO_REUSEADDR	0x0004
+#define SO_KEEPALIVE	0x0008
+#define SO_BROADCAST	0x0020
+#define SO_SNDTIMEO	0x1005
+#define SO_RCVTIMEO	0x1006
+#define SO_ERROR	0x1007
+#define SO_TYPE		0x1008
+
+#define TCP_NODELAY	0x01	/* level IPPROTO_TCP */
+
+#define MSG_PEEK	0x01
+#define MSG_DONTWAIT	0x08
+#define MSG_MORE	0x10
+
+#define SHUT_RD		0
+#define SHUT_WR		1
+#define SHUT_RDWR	2
+
+#define POLLIN		0x1
+#define POLLOUT		0x2
+#define POLLERR		0x4
+#define POLLNVAL	0x8
+#define POLLHUP		0x200
+
+#define F_GETFL		3
+#define F_SETFL		4
+#define O_NONBLOCK	1
+
+/* errno values (lwIP numbering, same as Linux) */
+#define EPERM		1
+#define ENOENT		2
+#define EINTR		4
+#define EIO		5
+#define EBADF		9
+#define EAGAIN		11
+#define EWOULDBLOCK	EAGAIN
+#define ENOMEM		12
+#define EFAULT		14
+#define EINVAL		22
+#define EMFILE		24
+#define ENOSYS		38
+#define ENOTSOCK	88
+#define EMSGSIZE	90
+#define EOPNOTSUPP	95
+#define EAFNOSUPPORT	97
+#define EADDRINUSE	98
+#define EADDRNOTAVAIL	99
+#define ENETDOWN	100
+#define ENETUNREACH	101
+#define ECONNABORTED	103
+#define ECONNRESET	104
+#define ENOBUFS		105
+#define EISCONN		106
+#define ENOTCONN	107
+#define ETIMEDOUT	110
+#define ECONNREFUSED	111
+#define EHOSTUNREACH	113
+#define EALREADY	114
+#define EINPROGRESS	115
+
+extern int errno;
+
+int socket(int domain, int type, int protocol);
+int bind(int fd, const struct sockaddr *addr, socklen_t len);
+int listen(int fd, int backlog);
+int accept(int fd, struct sockaddr *addr, socklen_t *len);
+int connect(int fd, const struct sockaddr *addr, socklen_t len);
+ssize_t send(int fd, const void *buf, size_t len, int flags);
+ssize_t recv(int fd, void *buf, size_t len, int flags);
+ssize_t sendto(int fd, const void *buf, size_t len, int flags,
+	       const struct sockaddr *to, socklen_t tolen);
+ssize_t recvfrom(int fd, void *buf, size_t len, int flags,
+		 struct sockaddr *from, socklen_t *fromlen);
+int shutdown(int fd, int how);
+int setsockopt(int fd, int level, int name, const void *val, socklen_t len);
+int getsockopt(int fd, int level, int name, void *val, socklen_t *len);
+int getsockname(int fd, struct sockaddr *addr, socklen_t *len);
+int getpeername(int fd, struct sockaddr *addr, socklen_t *len);
+int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms);
+int fcntl(int fd, int cmd, int val);
+int close(int fd);
+
+/* Resolve a host name or dotted quad to an IPv4 address (network order). */
+int gethostbyname4(const char *name, struct in_addr *out);
+int ifconfig_get(struct net_ifconfig *info);
+
+uint16_t htons(uint16_t x);
+uint16_t ntohs(uint16_t x);
+uint32_t htonl(uint32_t x);
+uint32_t ntohl(uint32_t x);
+in_addr_t inet_addr(const char *s);
+int inet_aton(const char *s, struct in_addr *out);
+
+/* Formats into a static buffer, overwritten by the next call. */
+char *inet_ntoa(struct in_addr in);
+const char *strerror(int err);

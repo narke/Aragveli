@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define SYS_FS		6
 #define SYS_HALT	7
@@ -203,6 +204,53 @@ run_lspci(void)
 }
 
 static int
+ends_with_elf(const char *s)
+{
+	unsigned int n = strlen(s); /* Flawfinder: ignore */
+
+	return n >= 4 && streq(s + n - 4, ".elf");
+}
+
+/*
+ * "nc" runs "/nc.elf"; names with a '/' or an ".elf" suffix are used as is.
+ * A failed exec ends the process, so the path is chosen before trying.
+ */
+static void
+exec_command(char **argv)
+{
+	/* Filled only within sizeof(path) below. */
+	char path[64]; /* Flawfinder: ignore */
+	const char *s;
+	unsigned int i = 0;
+
+	for (s = argv[0]; *s && *s != '/'; s++)
+	{
+		;
+	}
+
+	if (*s == '/' || ends_with_elf(argv[0]))
+	{
+		exec(argv[0], argv);
+		return;
+	}
+
+	path[i++] = '/';
+
+	for (s = argv[0]; *s && i < sizeof(path) - 5; s++)
+	{
+		path[i++] = *s;
+	}
+
+	path[i++] = '.';
+	path[i++] = 'e';
+	path[i++] = 'l';
+	path[i++] = 'f';
+	path[i] = '\0';
+
+	exec(path, argv);
+}
+
+static int
 run_program(char **argv)
 {
 	int status = 0;
@@ -210,7 +258,7 @@ run_program(char **argv)
 
 	if (pid == 0)
 	{
-		exec(argv[0], argv);
+		exec_command(argv);
 		exit(1);
 	}
 

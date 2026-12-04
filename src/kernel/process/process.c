@@ -280,6 +280,9 @@ process_exit(process_t *p, int status)
 	uint32_t pd;
 	uint32_t flags;
 
+	/* May block (lwip_close), so do it while still a normal thread. */
+	fd_close_all(p);
+
 	mutex_lock(&p->vm_lock);
 	pd = p->page_directory;
 	X86_IRQs_DISABLE(flags);
@@ -393,7 +396,7 @@ process_fork(process_t *parent, struct syscall_frame *frame)
 	strzcpy(child->cwd, parent->cwd, sizeof(child->cwd));
 	mutex_init(&child->vm_lock);
 
-	memcpy_s(child->fds, sizeof(child->fds), parent->fds, sizeof(parent->fds));
+	fd_inherit(child, parent);
 	LIST_INIT(&child->children);
 	TAILQ_INIT(&child->waiters);
 
@@ -408,6 +411,7 @@ process_fork(process_t *parent, struct syscall_frame *frame)
 		flags = spinlock_lock_irqsave(&proc_tree_lock);
 		LIST_REMOVE(child, sibling);
 		spinlock_unlock_irqrestore(&proc_tree_lock, flags);
+		fd_close_all(child);
 		page_directory_destroy(pd);
 		free(child);
 		return -1;
@@ -466,9 +470,9 @@ process_create_from_elf(const char *path)
 	p->page_directory = pd;
 	p->entry          = entry;
 	p->user_stack_top = esp;
-	p->fds[0]         = FD_CONSOLE;
-	p->fds[1]         = FD_CONSOLE;
-	p->fds[2]         = FD_CONSOLE;
+	p->fds[0].type    = FD_CONSOLE;
+	p->fds[1].type    = FD_CONSOLE;
+	p->fds[2].type    = FD_CONSOLE;
 	strzcpy(p->cwd, "/", sizeof(p->cwd));
 	mutex_init(&p->vm_lock);
 	LIST_INIT(&p->children);

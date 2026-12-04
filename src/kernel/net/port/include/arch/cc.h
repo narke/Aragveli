@@ -44,3 +44,7 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
 
 u32_t net_rand(void);
 #define LWIP_RAND() net_rand()
+
+/* Per-thread errno for the socket layer */
+int *sys_arch_errno(void);
+#define errno (*sys_arch_errno())

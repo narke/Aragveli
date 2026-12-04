@@ -46,6 +46,12 @@ semaphore_up(semaphore_t *semaphore)
 	if (t)
 	{
 		TAILQ_REMOVE(&semaphore->waitqueue, t, next);
+		t->on_waitqueue = false;
+
+		if (t->on_sleepers)
+		{
+			thread_sleeper_remove(t);
+		}
 	}
 	else
 	{
@@ -77,4 +83,57 @@ semaphore_down(semaphore_t *semaphore)
 	TAILQ_INSERT_TAIL(&semaphore->waitqueue, current_thread, next);
 	sched_sleep(&semaphore->lock);
 	X86_IRQs_ENABLE(flags);
+}
+
+bool
+semaphore_trydown(semaphore_t *semaphore)
+{
+	bool acquired = false;
+	uint32_t flags = spinlock_lock_irqsave(&semaphore->lock);
+
+	if (semaphore->count > 0)
+	{
+		semaphore->count--;
+		acquired = true;
+	}
+
+	spinlock_unlock_irqrestore(&semaphore->lock, flags);
+	return acquired;
+}
+
+int
+semaphore_down_timeout(semaphore_t *semaphore, uint32_t msec)
+{
+	thread_t *self;
+	uint32_t flags;
+
+	if (msec == 0)
+	{
+		semaphore_down(semaphore);
+		return 0;
+	}
+
+	flags = spinlock_lock_irqsave(&semaphore->lock);
+
+	if (semaphore->count > 0)
+	{
+		semaphore->count--;
+		spinlock_unlock_irqrestore(&semaphore->lock, flags);
+		return 0;
+	}
+
+	self = thread_get_current();
+	self->wait_sem = semaphore;
+	self->on_waitqueue = true;
+	self->timed_out = false;
+
+	TAILQ_INSERT_TAIL(&semaphore->waitqueue, self, next);
+
+	thread_sleeper_add(self, thread_ms_to_ticks(msec));
+	sched_sleep(&semaphore->lock);
+	X86_IRQs_ENABLE(flags);
+
+	/* Woken by semaphore_up or the tick; both unlinked us from both queues. */
+	self->wait_sem = NULL;
+	return self->timed_out ? -1 : 0;
 }

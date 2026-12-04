@@ -162,6 +162,24 @@ strncmp(const char *s1, const char *s2, size_t n)
 }
 
 char *
+strncpy(char *dst, const char *src, size_t n) /* Flawfinder: ignore */
+{
+	size_t i = 0;
+
+	for (; i < n && src[i] != '\0'; i++)
+	{
+		dst[i] = src[i];
+	}
+
+	for (; i < n; i++)
+	{
+		dst[i] = '\0';
+	}
+
+	return dst;
+}
+
+char *
 strchr(const char *s, int c)
 {
 	while (*s++)

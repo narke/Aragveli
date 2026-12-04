@@ -9,9 +9,18 @@
 
 typedef enum { PROC_LIVE, PROC_ZOMBIE } proc_state;
 
-#define PROC_NFDS	8
+#define PROC_NFDS	16
 #define FD_NONE		0
 #define FD_CONSOLE	1
+#define FD_SOCKET	2
+
+struct ksock;
+
+struct fd
+{
+	uint8_t		type;
+	struct ksock	*sock;		/* FD_SOCKET only, holds a reference */
+};
 
 typedef struct process {
 	int		pid;
@@ -28,7 +37,7 @@ typedef struct process {
 	LIST_HEAD(, process) children;
 	LIST_ENTRY(process) sibling;	/* on parent's children */
 	TAILQ_HEAD(, thread) waiters;	/* parents blocked in wait */
-	uint8_t		fds[PROC_NFDS];
+	struct fd	fds[PROC_NFDS];	/* only touched by the owning thread */
 	char		cwd[PATH_MAX];	/* current working directory*/
 } process_t;
 
@@ -43,3 +52,10 @@ int process_exec_elf(process_t *p, const char *path, char *const argv[]);
 int process_fork(process_t *parent, struct syscall_frame *frame);
 void process_exit(process_t *p, int status) __attribute__((noreturn));
 int process_wait(process_t *parent, int *status);
+
+/* File descriptors (fd.c) */
+int fd_alloc(process_t *p, uint8_t type, struct ksock *sock);
+struct fd *fd_get(process_t *p, int fd);
+int fd_close(process_t *p, int fd);
+void fd_inherit(process_t *child, process_t *parent);
+void fd_close_all(process_t *p);

@@ -12,7 +12,6 @@
 #include <arch/x86//irq.h>
 #include <process/scheduler.h>
 #include <process/thread.h>
-#include <net/net.h>
 #include <usb/usb.h>
 
 #include "pit.h"
@@ -86,11 +85,6 @@ timer_interrupt_handler(int number)
 	thread_sleep_tick();
 
 	usb_tick();
-
-	if (g_pit_ticks % 10 == 0)
-	{
-		net_wakeup();
-	}
 
 	if (g_pit_ticks % 100 == 0)
 	{

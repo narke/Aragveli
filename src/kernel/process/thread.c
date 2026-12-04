@@ -16,6 +16,7 @@
 #include <arch/x86/per_cpu.h>
 #include "thread.h"
 #include "scheduler.h"
+#include "semaphore.h"
 #include "process.h"
 
 extern void enter_user_mode(uint32_t, uint32_t);
@@ -272,10 +273,18 @@ thread_exit(void)
 	scheduler_switch_to_next(self);
 }
 
+uint32_t
+thread_ms_to_ticks(uint32_t msec)
+{
+	/* PIT runs at 100 Hz (10 ms per tick); round up, at least one tick */
+	uint32_t ticks = msec / 10 + (msec % 10 != 0);
+
+	return ticks ? ticks : 1;
+}
+
 void
 thread_sleep_ms(uint32_t msec)
 {
-	uint32_t ticks;
 	uint32_t flags;
 	thread_t *self;
 
@@ -284,20 +293,66 @@ thread_sleep_ms(uint32_t msec)
 		return;
 	}
 
-	/* PIT runs at 100 Hz (10 ms per tick); round up, at least one tick */
-	ticks = (msec + 9) / 10;
-
-	if (ticks == 0)
-	{
-		ticks = 1;
-	}
-
 	self = thread_get_current();
 	flags = spinlock_lock_irqsave(&sleeper_lock);
-	self->wake_tick = g_pit_ticks + ticks;
+	self->wake_tick = g_pit_ticks + thread_ms_to_ticks(msec);
+	self->on_sleepers = true;
 	TAILQ_INSERT_TAIL(&sleepers, self, sleep_next);
 	sched_sleep(&sleeper_lock);
 	X86_IRQs_ENABLE(flags);
+}
+
+void
+thread_sleeper_add(thread_t *t, uint32_t ticks)
+{
+	spinlock_lock(&sleeper_lock);
+
+	t->wake_tick = g_pit_ticks + ticks;
+	t->on_sleepers = true;
+	TAILQ_INSERT_TAIL(&sleepers, t, sleep_next);
+
+	spinlock_unlock(&sleeper_lock);
+}
+
+void
+thread_sleeper_remove(thread_t *t)
+{
+	spinlock_lock(&sleeper_lock);
+
+	if (t->on_sleepers)
+	{
+		TAILQ_REMOVE(&sleepers, t, sleep_next);
+		t->on_sleepers = false;
+	}
+
+	spinlock_unlock(&sleeper_lock);
+}
+
+/*
+ * Expire a timed semaphore waiter. The lock order is sem then sleepers, so
+ * only a trylock is allowed here; on contention retry on the next tick.
+ */
+static bool
+sleeper_expire_sem(thread_t *t)
+{
+	struct semaphore *sem = t->wait_sem;
+
+	if (!spinlock_trylock(&sem->lock))
+	{
+		return false;
+	}
+
+	/* Both locks held: on_sleepers implies still on sem's waitqueue. */
+	assert(t->on_waitqueue);
+
+	TAILQ_REMOVE(&sem->waitqueue, t, next);
+
+	t->on_waitqueue = false;
+	t->timed_out = true;
+
+	spinlock_unlock(&sem->lock);
+
+	return true;
 }
 
 void
@@ -316,11 +371,19 @@ thread_sleep_tick(void)
 	{
 		tmp = TAILQ_NEXT(t, sleep_next);
 
-		if ((int32_t)(now - t->wake_tick) >= 0)
+		if ((int32_t)(now - t->wake_tick) < 0)
 		{
-			TAILQ_REMOVE(&sleepers, t, sleep_next);
-			TAILQ_INSERT_TAIL(&ready, t, sleep_next);
+			continue;
 		}
+
+		if (t->wait_sem != NULL && !sleeper_expire_sem(t))
+		{
+			continue;
+		}
+
+		TAILQ_REMOVE(&sleepers, t, sleep_next);
+		t->on_sleepers = false;
+		TAILQ_INSERT_TAIL(&ready, t, sleep_next);
 	}
 
 	spinlock_unlock_irqrestore(&sleeper_lock, flags);

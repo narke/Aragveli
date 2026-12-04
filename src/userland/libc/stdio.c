@@ -11,7 +11,7 @@
 #define SYS_WRITE 1
 #define SYS_READ  4
 
-static int
+int
 write(int fd, const void *buf, size_t len)
 {
 	int ret;
