@@ -16,20 +16,27 @@
 static spinlock_t console_lock = SPINLOCK_INIT;
 
 static void
-print_hex(unsigned long int number)
+print_hex(unsigned long int number, int width)
 {
 	char buffer[16]; /* Flawfinder: ignore */
 	int i = 0;
 
-	while (number != 0)
+	do
 	{
 		int n = number % 16;
 		buffer[i++] = (char)(n < 10 ? n + '0' : n + 87);
 		number /= 16;
+	} while (number != 0);
+
+	for (; width > i; width--)
+	{
+		vbe_draw_character('0');
 	}
 
 	for (i = i - 1; i >= 0; i--)
+	{
 		vbe_draw_character(buffer[i]);
+	}
 }
 
 static void
@@ -37,6 +44,7 @@ __vprintf(const char *fmt, va_list args)
 {
 	bool format_modifiers = false;
 	bool prefix_long = false;
+	int width = 0;
 
 	while (*fmt)
 	{
@@ -49,15 +57,24 @@ __vprintf(const char *fmt, va_list args)
 		{
 			fmt++; // skip '%'
 			prefix_long = false;
+			width = 0;
 		}
 
 		switch(*fmt++)
 		{
+			/* Zero-padded width, honoured by %x only. */
+			case '0': case '1': case '2': case '3': case '4':
+			case '5': case '6': case '7': case '8': case '9':
+				width = width * 10 + (*(fmt - 1) - '0');
+				format_modifiers = true;
+				break;
+
 			case 'c':
 				{
 					int c = va_arg(args, int);
 					vbe_draw_character((char)c);
 				}
+				format_modifiers = false;
 				break;
 
 			case 'l':
@@ -150,7 +167,7 @@ __vprintf(const char *fmt, va_list args)
 			case 'p':
 				vbe_draw_character('0');
 				vbe_draw_character('x');
-				print_hex((unsigned long int)(uintptr_t)va_arg(args, void *));
+				print_hex((unsigned long int)(uintptr_t)va_arg(args, void *), 0);
 				format_modifiers = false;
 				break;
 
@@ -163,7 +180,7 @@ __vprintf(const char *fmt, va_list args)
 					else
 						number = va_arg(args, unsigned int);
 
-					print_hex(number);
+					print_hex(number, width > 16 ? 16 : width);
 				}
 				format_modifiers = false;
 				break;
@@ -187,15 +204,18 @@ __vprintf(const char *fmt, va_list args)
 							vbe_draw_character(*s++);
 					}
 				}
+				format_modifiers = false;
 				break;
 
 			case 'n':
 				vbe_draw_character('%');
 				vbe_draw_character('n');
+				format_modifiers = false;
 				break;
 
 			case '%':
 				vbe_draw_character('%');
+				format_modifiers = false;
 				break;
 
 			default:

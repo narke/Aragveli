@@ -287,7 +287,7 @@ read_mac_address(void)
 	rtl8139_device.mac_addr[5] = (uint8_t)(mac_part2 >> 8);
 
 	vbe_set_color(NORMAL_YELLOW);
-	kprintf("MAC address: %x:%x:%x:%x:%x:%x\n",
+	kprintf("MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n",
 			rtl8139_device.mac_addr[0],
 			rtl8139_device.mac_addr[1],
 			rtl8139_device.mac_addr[2],
