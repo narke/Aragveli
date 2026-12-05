@@ -13,6 +13,7 @@
 #include <lib/c/string.h>
 #include <lib/queue.h>
 #include <lib/types.h>
+#include <process/poll.h>
 #include <process/scheduler.h>
 #include <process/thread.h>
 
@@ -154,6 +155,7 @@ keyboard_irq(int irq_level)
 	}
 
 	spinlock_unlock(&kbd_lock);
+	poll_wake_all();
 }
 
 void
@@ -167,6 +169,17 @@ keyboard_push(char c)
 	}
 
 	spinlock_unlock_irqrestore(&kbd_lock, flags);
+	poll_wake_all();
+}
+
+size_t
+keyboard_available(void)
+{
+	uint32_t flags = spinlock_lock_irqsave(&kbd_lock);
+	size_t n = ring_count;
+	spinlock_unlock_irqrestore(&kbd_lock, flags);
+
+	return n;
 }
 
 static void
@@ -193,26 +206,24 @@ keyboard_read(void *buf, size_t len)
 {
 	uint8_t *dst = buf;
 	size_t n = 0;
+	uint32_t flags;
 
 	if (!buf || len == 0)
 		return 0;
 
-	while (n < len)
+	flags = spinlock_lock_irqsave(&kbd_lock);
+
+	while (ring_count == 0)
 	{
-		uint8_t c;
-		uint32_t flags = spinlock_lock_irqsave(&kbd_lock);
-
-		while (ring_pop(&c) != 0)
-		{
-			TAILQ_INSERT_TAIL(&waiters, thread_get_current(), next);
-			sched_sleep(&kbd_lock);
-			spinlock_lock(&kbd_lock);
-		}
-
-		spinlock_unlock_irqrestore(&kbd_lock, flags);
-
-		dst[n++] = c;
+		TAILQ_INSERT_TAIL(&waiters, thread_get_current(), next);
+		sched_sleep(&kbd_lock);
+		spinlock_lock(&kbd_lock);
 	}
+
+	while (n < len && ring_pop(&dst[n]) == 0)
+		n++;
+
+	spinlock_unlock_irqrestore(&kbd_lock, flags);
 
 	return n;
 }

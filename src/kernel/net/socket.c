@@ -11,6 +11,7 @@
 #include <lwip/api.h>
 #include <lwip/netif.h>
 #include <lwip/tcpip.h>
+#include <lwip/priv/sockets_priv.h>
 #include <lib/c/stdlib.h>
 #include <lib/c/string.h>
 #include <lib/c/stdbool.h>
@@ -18,24 +19,55 @@
 #include <arch/x86/spinlock.h>
 #include <arch/x86/syscall.h>
 #include <arch/x86/uaccess.h>
+#include <process/poll.h>
 #include <process/process.h>
 #include <process/thread.h>
 
 #include "net.h"
 #include "socket.h"
 
-#define NET_CHUNK	8192	/* bounce buffer, also the max datagram size */
+#define NET_CHUNK	8192	/* stream bounce buffer */
+#define NET_DGRAM_MAX	65507	/* largest UDP payload over IPv4 */
+#define NET_DGRAM_BUF	65535	/* largest datagram lwIP can deliver */
+#define NET_IOV_MAX	16
 #define NET_OPT_MAX	64
 #define NET_NAME_MAX	256
-#define NET_POLL_MAX	(2 * PROC_NFDS)
 
 struct ksock
 {
 	int lwip_fd;
+	int type;		/* SOCK_STREAM, SOCK_DGRAM or SOCK_RAW */
 	int refs;		/* under ref_lock */
 };
 
+/* struct iovec and struct msghdr as laid out by 32-bit userland. */
+struct uiovec
+{
+	uint32_t base;
+	uint32_t len;
+};
+
+struct umsghdr
+{
+	uint32_t name;
+	uint32_t namelen;
+	uint32_t iov;
+	int32_t  iovlen;
+	uint32_t control;
+	uint32_t controllen;
+	int32_t  flags;
+};
+
+struct iov_cursor
+{
+	const struct uiovec *iov;
+	int count;
+	int index;
+	uint32_t offset;
+};
+
 static spinlock_t ref_lock = SPINLOCK_INIT;
+static netconn_callback lwip_event_callback;
 
 void
 ksock_ref(struct ksock *sock)
@@ -77,9 +109,40 @@ neg_errno(void)
 				     asm volatile("sti" ::: "memory"); } while (0)
 #define NET_IRQS_RESTORE(flags)	X86_IRQs_ENABLE(flags)
 
+static void
+ksock_event(struct netconn *conn, enum netconn_evt evt, u16_t len)
+{
+	lwip_event_callback(conn, evt, len);
+	poll_wake_all();
+}
+
+/*
+ * Chain lwIP's socket event callback so poll() sleepers wake up. Accepted
+ * connections inherit the listener's callback, so they come pre-hooked.
+ */
+static void
+hook_events(int lwip_fd)
+{
+	struct lwip_sock *ls;
+
+	LOCK_TCPIP_CORE();
+
+	ls = lwip_socket_dbg_get_socket(lwip_fd);
+
+	if (ls && ls->conn && ls->conn->callback != ksock_event)
+	{
+		lwip_event_callback = ls->conn->callback;
+		/* Readers outside the core lock must see the saved callback first. */
+		asm volatile("" ::: "memory");
+		ls->conn->callback = ksock_event;
+	}
+
+	UNLOCK_TCPIP_CORE();
+}
+
 /* Wrap a new lwIP socket in a process fd; closes it on failure. */
 static int
-install_socket(process_t *p, int lwip_fd)
+install_socket(process_t *p, int lwip_fd, int type)
 {
 	struct ksock *sock = malloc(sizeof(*sock));
 	int fd;
@@ -90,7 +153,10 @@ install_socket(process_t *p, int lwip_fd)
 		return -ENOMEM;
 	}
 
+	hook_events(lwip_fd);
+
 	sock->lwip_fd = lwip_fd;
+	sock->type = type;
 	sock->refs = 1;
 	fd = fd_alloc(p, FD_SOCKET, sock);
 
@@ -103,17 +169,17 @@ install_socket(process_t *p, int lwip_fd)
 	return fd;
 }
 
-static int
+static struct ksock *
 lookup(process_t *p, uint32_t fd)
 {
 	struct fd *f = fd_get(p, (int)fd);
 
 	if (!f || f->type != FD_SOCKET)
 	{
-		return -1;
+		return NULL;
 	}
 
-	return f->sock->lwip_fd;
+	return f->sock;
 }
 
 static int
@@ -178,24 +244,102 @@ addr_to_user(process_t *p, uint32_t user_address, uint32_t ulenp, uint32_t user_
 	return 0;
 }
 
-static ssize_t
-do_send(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
-	const struct sockaddr *to, socklen_t tolen)
+static int
+iov_total(const struct uiovec *iov, int count, size_t *total)
 {
+	*total = 0;
+
+	for (int i = 0; i < count; i++)
+	{
+		if (iov[i].len > 0x7fffffffU - *total)
+		{
+			return -EINVAL;
+		}
+
+		*total += iov[i].len;
+	}
+
+	return 0;
+}
+
+/* Copy n bytes between buffer and the user iovecs, advancing the cursor. */
+static int
+iov_copy(process_t *p, struct iov_cursor *c, uint8_t *buffer, size_t n, bool to_user)
+{
+	while (n > 0)
+	{
+		const struct uiovec *v;
+		size_t chunk;
+		int r;
+
+		if (c->index >= c->count)
+		{
+			return -EFAULT;
+		}
+
+		v = &c->iov[c->index];
+
+		if (c->offset == v->len)
+		{
+			c->index++;
+			c->offset = 0;
+			continue;
+		}
+
+		chunk = v->len - c->offset;
+
+		if (chunk > n)
+		{
+			chunk = n;
+		}
+
+		r = to_user
+			? copy_to_user(p->page_directory, v->base + c->offset, buffer, chunk)
+			: copy_from_user(p->page_directory, buffer, v->base + c->offset, chunk);
+
+		if (r != 0)
+		{
+			return -EFAULT;
+		}
+
+		c->offset += chunk;
+		buffer += chunk;
+		n -= chunk;
+	}
+
+	return 0;
+}
+
+static ssize_t
+do_send(process_t *p, struct ksock *sock, const struct uiovec *iov, int count,
+	int flags, const struct sockaddr *to, socklen_t tolen)
+{
+	struct iov_cursor cursor = { iov, count, 0, 0 };
+	bool dgram = sock->type != SOCK_STREAM;
+	size_t length;
 	size_t total = 0;
+	size_t cap;
 	uint8_t *bounce;
+	int r = iov_total(iov, count, &length);
+
+	if (r < 0)
+	{
+		return r;
+	}
 
 	if (length == 0)
 	{
 		return 0;
 	}
 
-	if (to != NULL && length > NET_CHUNK)
+	if (dgram && length > NET_DGRAM_MAX)
 	{
 		return -EMSGSIZE;
 	}
 
-	bounce = malloc(length < NET_CHUNK ? length : NET_CHUNK);
+	/* A datagram has to leave in one call, so it is bounced whole. */
+	cap = (dgram || length < NET_CHUNK) ? length : NET_CHUNK;
+	bounce = malloc(cap);
 
 	if (!bounce)
 	{
@@ -205,23 +349,23 @@ do_send(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
 	while (total < length)
 	{
 		size_t n = length - total;
-		ssize_t r;
+		ssize_t sent;
 
-		if (n > NET_CHUNK)
+		if (n > cap)
 		{
-			n = NET_CHUNK;
+			n = cap;
 		}
 
-		if (copy_from_user(p->page_directory, bounce, user_buffer + total, n) != 0)
+		if (iov_copy(p, &cursor, bounce, n, false) != 0)
 		{
 			free(bounce);
 			return total ? (ssize_t)total : -EFAULT;
 		}
 
-		r = to ? lwip_sendto(s, bounce, n, flags, to, tolen)
-		       : lwip_send(s, bounce, n, flags);
+		sent = to ? lwip_sendto(sock->lwip_fd, bounce, n, flags, to, tolen)
+			  : lwip_send(sock->lwip_fd, bounce, n, flags);
 
-		if (r < 0)
+		if (sent < 0)
 		{
 			int err = neg_errno();
 
@@ -229,9 +373,9 @@ do_send(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
 			return total ? (ssize_t)total : err;
 		}
 
-		total += (size_t)r;
+		total += (size_t)sent;
 
-		if ((size_t)r < n)
+		if ((size_t)sent < n)
 		{
 			break;
 		}
@@ -241,21 +385,30 @@ do_send(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
 	return (ssize_t)total;
 }
 
+/* msg_flags non-NULL: go through recvmsg so truncation gets reported. */
 static ssize_t
-do_recv(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
-	struct sockaddr *from, socklen_t *fromlen)
+do_recv(process_t *p, struct ksock *sock, const struct uiovec *iov, int count,
+	int flags, struct sockaddr *from, socklen_t *fromlen, int *msg_flags)
 {
+	struct iov_cursor cursor = { iov, count, 0, 0 };
+	size_t cap = (sock->type != SOCK_STREAM) ? NET_DGRAM_BUF : NET_CHUNK;
+	size_t length;
 	uint8_t *bounce;
-	ssize_t r;
+	ssize_t r = iov_total(iov, count, &length);
+
+	if (r < 0)
+	{
+		return r;
+	}
 
 	if (length == 0)
 	{
 		return 0;
 	}
 
-	if (length > NET_CHUNK)
+	if (length > cap)
 	{
-		length = NET_CHUNK;
+		length = cap;
 	}
 
 	bounce = malloc(length);
@@ -265,15 +418,45 @@ do_recv(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
 		return -ENOMEM;
 	}
 
-	r = from ? lwip_recvfrom(s, bounce, length, flags, from, fromlen)
-		 : lwip_recv(s, bounce, length, flags);
+	if (msg_flags)
+	{
+		struct iovec kiov = { bounce, length };
+		struct msghdr km = {
+			.msg_name	= from,
+			.msg_namelen	= from ? *fromlen : 0,
+			.msg_iov	= &kiov,
+			.msg_iovlen	= 1,
+		};
+
+		r = lwip_recvmsg(sock->lwip_fd, &km, flags);
+
+		if (r >= 0)
+		{
+			/* lwIP reports the full datagram length; we copied less. */
+			if ((size_t)r > length)
+			{
+				r = (ssize_t)length;
+			}
+
+			*msg_flags = km.msg_flags;
+
+			if (from)
+			{
+				*fromlen = km.msg_namelen;
+			}
+		}
+	}
+	else
+	{
+		r = from ? lwip_recvfrom(sock->lwip_fd, bounce, length, flags, from, fromlen)
+			 : lwip_recv(sock->lwip_fd, bounce, length, flags);
+	}
 
 	if (r < 0)
 	{
 		r = neg_errno();
 	}
-	else if (r > 0 && copy_to_user(p->page_directory, user_buffer, bounce,
-				       (size_t)r) != 0)
+	else if (r > 0 && iov_copy(p, &cursor, bounce, (size_t)r, true) != 0)
 	{
 		r = -EFAULT;
 	}
@@ -285,12 +468,13 @@ do_recv(process_t *p, int s, uint32_t user_buffer, size_t length, int flags,
 ssize_t
 ksock_read(process_t *p, struct ksock *sock, uint32_t user_buffer, size_t length)
 {
+	struct uiovec iov = { user_buffer, length };
 	uint32_t flags;
 	ssize_t r;
 
 	NET_IRQS_ON(flags);
 	errno = 0;
-	r = do_recv(p, sock->lwip_fd, user_buffer, length, 0, NULL, NULL);
+	r = do_recv(p, sock, &iov, 1, 0, NULL, NULL, NULL);
 	NET_IRQS_RESTORE(flags);
 
 	return r;
@@ -299,87 +483,173 @@ ksock_read(process_t *p, struct ksock *sock, uint32_t user_buffer, size_t length
 ssize_t
 ksock_write(process_t *p, struct ksock *sock, uint32_t user_buffer, size_t length)
 {
+	struct uiovec iov = { user_buffer, length };
 	uint32_t flags;
 	ssize_t r;
 
 	NET_IRQS_ON(flags);
 	errno = 0;
-	r = do_send(p, sock->lwip_fd, user_buffer, length, 0, NULL, 0);
+	r = do_send(p, sock, &iov, 1, 0, NULL, 0);
 	NET_IRQS_RESTORE(flags);
 
 	return r;
 }
 
-static int
-net_poll(process_t *p, uint32_t ufds, uint32_t nfds, int timeout)
+int
+ksock_poll_scan(struct ksock *const *socks, struct pollfd *fds, uint32_t n)
 {
-	struct pollfd ufd[NET_POLL_MAX];
-	struct pollfd kfd[NET_POLL_MAX];
-	int ready = 0;
-	bool any_socket = false;
+	int r;
 
-	if (nfds > NET_POLL_MAX)
+	for (uint32_t i = 0; i < n; i++)
 	{
-		return -EINVAL;
+		fds[i].fd = socks[i]->lwip_fd;
+		fds[i].revents = 0;
 	}
 
-	if (nfds && copy_from_user(p->page_directory, ufd, ufds,
-				   nfds * sizeof(struct pollfd)) != 0)
+	errno = 0;
+	r = lwip_poll(fds, n, 0);
+
+	return r < 0 ? neg_errno() : r;
+}
+
+int
+ksock_ioctl(process_t *p, struct ksock *sock, uint32_t cmd, uint32_t argp)
+{
+	int value = 0;
+	uint32_t flags;
+	int r;
+
+	if (cmd != (uint32_t)FIONREAD && cmd != (uint32_t)FIONBIO)
 	{
-		return -EFAULT;
+		return -ENOTTY;
 	}
 
-	for (uint32_t i = 0; i < nfds; i++)
-	{
-		int s = ufd[i].fd < 0 ? -1 : lookup(p, (uint32_t)ufd[i].fd);
-
-		kfd[i].fd = s;
-		kfd[i].events = ufd[i].events;
-		kfd[i].revents = 0;
-		ufd[i].revents = (ufd[i].fd >= 0 && s < 0) ? POLLNVAL : 0;
-
-		if (s >= 0)
-		{
-			any_socket = true;
-		}
-
-		if (ufd[i].revents)
-		{
-			ready++;
-		}
-	}
-
-	/* Only bad fds: report now. No fd at all: plain sleep, like poll(2). */
-	if (any_socket && ready == 0)
-	{
-		if (lwip_poll(kfd, nfds, timeout) < 0)
-		{
-			return neg_errno();
-		}
-	}
-	else if (!any_socket && ready == 0 && timeout > 0)
-	{
-		thread_sleep_ms((uint32_t)timeout);
-	}
-
-	for (uint32_t i = 0; i < nfds; i++)
-	{
-		if (kfd[i].fd >= 0)
-		{
-			ufd[i].revents = kfd[i].revents;
-
-			if (ufd[i].revents)
-				ready++;
-		}
-	}
-
-	if (nfds && copy_to_user(p->page_directory, ufds, ufd,
-				 nfds * sizeof(struct pollfd)) != 0)
+	if (cmd == (uint32_t)FIONBIO
+	    && copy_user_u32(p->page_directory, argp, (uint32_t *)&value) != 0)
 	{
 		return -EFAULT;
 	}
 
-	return ready;
+	NET_IRQS_ON(flags);
+	errno = 0;
+	r = lwip_ioctl(sock->lwip_fd, (long)cmd, &value) < 0 ? neg_errno() : 0;
+	NET_IRQS_RESTORE(flags);
+
+	if (r == 0 && cmd == (uint32_t)FIONREAD
+	    && write_user_u32(p->page_directory, argp, (uint32_t)value) != 0)
+	{
+		return -EFAULT;
+	}
+
+	return r;
+}
+
+static int
+msg_from_user(process_t *p, uint32_t umsg, struct umsghdr *m, struct uiovec *iov)
+{
+	if (copy_from_user(p->page_directory, m, umsg, sizeof(*m)) != 0)
+	{
+		return -EFAULT;
+	}
+
+	if (m->iovlen < 0 || m->iovlen > NET_IOV_MAX)
+	{
+		return -EMSGSIZE;
+	}
+
+	if (m->iovlen && copy_from_user(p->page_directory, iov, m->iov,
+					(size_t)m->iovlen * sizeof(*iov)) != 0)
+	{
+		return -EFAULT;
+	}
+
+	return 0;
+}
+
+static int
+net_sendmsg(process_t *p, struct ksock *sock, uint32_t umsg, int flags)
+{
+	struct uiovec iov[NET_IOV_MAX];
+	struct sockaddr_storage ss;
+	struct umsghdr m;
+	int r = msg_from_user(p, umsg, &m, iov);
+
+	if (r < 0)
+	{
+		return r;
+	}
+
+	/* Ancillary data is not supported; msg_control is ignored. */
+	if (!m.name)
+	{
+		return do_send(p, sock, iov, m.iovlen, flags, NULL, 0);
+	}
+
+	r = addr_from_user(p, m.name, m.namelen, &ss);
+
+	if (r < 0)
+	{
+		return r;
+	}
+
+	return do_send(p, sock, iov, m.iovlen, flags,
+		       (struct sockaddr *)&ss, m.namelen);
+}
+
+static int
+net_recvmsg(process_t *p, struct ksock *sock, uint32_t umsg, int flags)
+{
+	struct uiovec iov[NET_IOV_MAX];
+	struct sockaddr_storage ss;
+	socklen_t sslen = sizeof(ss);
+	struct umsghdr m;
+	int msg_flags = 0;
+	bool want_name;
+	int r = msg_from_user(p, umsg, &m, iov);
+
+	if (r < 0)
+	{
+		return r;
+	}
+
+	/* A stream's peer is fixed; recvmsg() leaves msg_name alone for it. */
+	want_name = m.name && sock->type != SOCK_STREAM;
+	memset(&ss, 0, sizeof(ss));
+
+	r = do_recv(p, sock, iov, m.iovlen, flags,
+		    want_name ? (struct sockaddr *)&ss : NULL,
+		    want_name ? &sslen : NULL, &msg_flags);
+
+	if (r < 0)
+	{
+		return r;
+	}
+
+	if (want_name)
+	{
+		uint32_t n = sslen < m.namelen ? sslen : m.namelen;
+
+		if (n && copy_to_user(p->page_directory, m.name, &ss, n) != 0)
+		{
+			return -EFAULT;
+		}
+
+		m.namelen = sslen;
+	}
+	else
+	{
+		m.namelen = 0;
+	}
+
+	m.controllen = 0;
+	m.flags = msg_flags;
+
+	if (copy_to_user(p->page_directory, umsg, &m, sizeof(m)) != 0)
+	{
+		return -EFAULT;
+	}
+
+	return r;
 }
 
 static int
@@ -448,6 +718,8 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 {
 	struct sockaddr_storage ss;
 	socklen_t sslen = sizeof(ss);
+	struct ksock *sock = NULL;
+	struct uiovec iov = { a[1], a[2] };
 	uint32_t user_length;
 	int s = -1;
 	int r;
@@ -456,19 +728,21 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 	if (op != NET_SOCKET && op != NET_POLL && op != NET_GETHOSTBYNAME
 	    && op != NET_IFCONFIG)
 	{
-		s = lookup(p, a[0]);
+		sock = lookup(p, a[0]);
 
-		if (s < 0)
+		if (!sock)
 		{
 			return -EBADF;
 		}
+
+		s = sock->lwip_fd;
 	}
 
 	switch (op)
 	{
 		case NET_SOCKET:
 			s = lwip_socket((int)a[0], (int)a[1], (int)a[2]);
-			return s < 0 ? neg_errno() : install_socket(p, s);
+			return s < 0 ? neg_errno() : install_socket(p, s, (int)a[1]);
 
 		case NET_BIND:
 		case NET_CONNECT:
@@ -502,7 +776,7 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 				return neg_errno();
 			}
 
-			r = install_socket(p, r);
+			r = install_socket(p, r, SOCK_STREAM);
 
 			if (r >= 0 && addr_to_user(p, a[1], a[2], user_length, &ss, sslen) != 0)
 			{
@@ -512,15 +786,15 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 			return r;
 
 		case NET_SEND:
-			return do_send(p, s, a[1], a[2], (int)a[3], NULL, 0);
+			return do_send(p, sock, &iov, 1, (int)a[3], NULL, 0);
 
 		case NET_RECV:
-			return do_recv(p, s, a[1], a[2], (int)a[3], NULL, NULL);
+			return do_recv(p, sock, &iov, 1, (int)a[3], NULL, NULL, NULL);
 
 		case NET_SENDTO:
 			if (!a[4])
 			{
-				return do_send(p, s, a[1], a[2], (int)a[3], NULL, 0);
+				return do_send(p, sock, &iov, 1, (int)a[3], NULL, 0);
 			}
 
 			r = addr_from_user(p, a[4], a[5], &ss);
@@ -530,7 +804,7 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 				return r;
 			}
 
-			return do_send(p, s, a[1], a[2], (int)a[3],
+			return do_send(p, sock, &iov, 1, (int)a[3],
 				       (struct sockaddr *)&ss, a[5]);
 
 		case NET_RECVFROM:
@@ -541,8 +815,8 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 				return r;
 			}
 
-			r = do_recv(p, s, a[1], a[2], (int)a[3],
-				    (struct sockaddr *)&ss, &sslen);
+			r = do_recv(p, sock, &iov, 1, (int)a[3],
+				    (struct sockaddr *)&ss, &sslen, NULL);
 
 			if (r >= 0 && addr_to_user(p, a[4], a[5], user_length, &ss, sslen) != 0)
 			{
@@ -550,6 +824,12 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 			}
 
 			return r;
+
+		case NET_SENDMSG:
+			return net_sendmsg(p, sock, a[1], (int)a[2]);
+
+		case NET_RECVMSG:
+			return net_recvmsg(p, sock, a[1], (int)a[2]);
 
 		case NET_SHUTDOWN:
 			return lwip_shutdown(s, (int)a[1]) < 0 ? neg_errno() : 0;
@@ -618,9 +898,6 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 			}
 
 			return addr_to_user(p, a[1], a[2], user_length, &ss, sslen);
-
-		case NET_POLL:
-			return net_poll(p, a[0], a[1], (int)a[2]);
 
 		case NET_GETHOSTBYNAME:
 			return net_gethostbyname(p, a[0], a[1]);

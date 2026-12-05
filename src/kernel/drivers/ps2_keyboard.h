@@ -11,6 +11,12 @@
 
 void keyboard_setup(void);
 
-/* Blocking read into a kernel buffer. Returns bytes read (0 if len == 0). */
+/*
+ * Read into a kernel buffer: blocks until at least one byte is buffered, then
+ * returns what is available, up to len (0 if len == 0).
+ */
 size_t keyboard_read(void *buf, size_t len);
 void keyboard_push(char c);
+
+/* Bytes buffered and readable without blocking. */
+size_t keyboard_available(void);

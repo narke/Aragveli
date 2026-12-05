@@ -7,7 +7,12 @@
 
 #pragma once
 
+#include <lib/types.h>
+
 #define EOF  (-1)
+
+/* Raw bytes to the console, serialized with kprintf(). */
+void vbe_console_write(const char *s, size_t len);
 
 void vbe_console_format(const char *fmt, ...)
 	__attribute__((format(__printf__, 1, 2)));

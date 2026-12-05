@@ -3,6 +3,7 @@
 #include <lib/types.h>
 
 struct ksock;
+struct pollfd;
 struct process;
 struct syscall_frame;
 
@@ -21,10 +22,12 @@ struct syscall_frame;
 #define NET_GETSOCKOPT	11	/* fd, level, name, val, &len */
 #define NET_GETSOCKNAME	12	/* fd, addr, &addrlen */
 #define NET_GETPEERNAME	13	/* fd, addr, &addrlen */
-#define NET_POLL	14	/* fds, nfds, timeout_ms */
+#define NET_POLL	14	/* reserved: poll() is SYS_POLL */
 #define NET_GETHOSTBYNAME 15	/* name, &ipv4 (network order) */
 #define NET_IFCONFIG	16	/* struct net_ifconfig * */
 #define NET_FCNTL	17	/* fd, cmd, val */
+#define NET_SENDMSG	18	/* fd, msghdr, flags */
+#define NET_RECVMSG	19	/* fd, msghdr, flags */
 
 #define NET_MAX_ARGS	6
 
@@ -46,5 +49,12 @@ ssize_t ksock_read(struct process *p, struct ksock *sock, uint32_t ubuf,
 		   size_t len);
 ssize_t ksock_write(struct process *p, struct ksock *sock, uint32_t ubuf,
 		    size_t len);
+
+/* Non-blocking readiness of n sockets; fills fds[i].revents. */
+int ksock_poll_scan(struct ksock *const *socks, struct pollfd *fds, uint32_t n);
+
+/* FIONREAD / FIONBIO; argp is a user int pointer. */
+int ksock_ioctl(struct process *p, struct ksock *sock, uint32_t cmd,
+		uint32_t argp);
 
 uint32_t sys_net(struct syscall_frame *frame);

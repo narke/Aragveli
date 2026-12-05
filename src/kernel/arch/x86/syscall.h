@@ -22,6 +22,9 @@
 #define SYS_PCI		9
 #define SYS_NET		10	/* opcodes in net/socket.h */
 #define SYS_CLOSE	11
+#define SYS_POLL	12	/* fds, nfds, timeout_ms */
+#define SYS_DUP		13	/* oldfd, newfd (-1: lowest free) */
+#define SYS_IOCTL	14	/* fd, cmd, argp */
 
 // SYS_FS opcodes (ebx)
 #define FS_LS		0

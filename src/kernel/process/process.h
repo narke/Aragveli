@@ -57,5 +57,6 @@ int process_wait(process_t *parent, int *status);
 int fd_alloc(process_t *p, uint8_t type, struct ksock *sock);
 struct fd *fd_get(process_t *p, int fd);
 int fd_close(process_t *p, int fd);
+int fd_dup(process_t *p, int oldfd, int newfd);
 void fd_inherit(process_t *child, process_t *parent);
 void fd_close_all(process_t *p);

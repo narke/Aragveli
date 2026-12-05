@@ -32,8 +32,8 @@ void sys_mark_tcpip_thread(void);
 #define DEFAULT_ACCEPTMBOX_SIZE    8
 
 #define MEM_ALIGNMENT              4
-#define MEM_SIZE                   (128 * 1024)
-#define PBUF_POOL_SIZE             64
+#define MEM_SIZE                   (256 * 1024)
+#define PBUF_POOL_SIZE             96
 #define MEMP_NUM_PBUF              32
 #define MEMP_NUM_NETCONN           16
 #define MEMP_NUM_NETBUF            16
@@ -66,8 +66,20 @@ void sys_mark_tcpip_thread(void);
 #define LWIP_LOOPBACK_MAX_PBUFS    32   /* cap queued loopback pbufs */
 #define LWIP_STATS                 0
 
+/* Room to fragment and reassemble a 64 KB UDP datagram (45 fragments). */
+#define IP_FRAG                    1
+#define IP_REASSEMBLY              1
+#define IP_REASS_MAX_PBUFS         48
+#define MEMP_NUM_FRAG_PBUF         48
+/* Hold every fragment while ARP resolves, not just the last one. */
+#define ARP_QUEUEING               1
+#define ARP_QUEUE_LEN              48
+#define MEMP_NUM_ARP_QUEUE         48
+
 #define LWIP_SO_RCVTIMEO           1
 #define LWIP_SO_SNDTIMEO           1
+#define LWIP_SO_RCVBUF             1	/* FIONREAD on TCP */
+#define LWIP_FIONREAD_LINUXMODE    1	/* FIONREAD on UDP: next datagram */
 #define LWIP_SO_REUSE              1
 #define LWIP_SOCKET_SELECT         1
 #define LWIP_SOCKET_POLL           1

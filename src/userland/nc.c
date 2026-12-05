@@ -5,7 +5,8 @@
  * found in the LICENSE file.
  *
  * Minimal netcat:
- *   nc <host> <port> [text...]     TCP: send text + CRLF, print the reply
+ *   nc <host> <port>               TCP: send typed lines, print replies
+ *   nc <host> <port> <text...>     TCP: send text + CRLF, print the reply
  *   nc -u <host> <port> <text...>  UDP: send one datagram, print one reply
  *   nc -l <port>                   TCP: accept one peer, print and echo back
  */
@@ -78,19 +79,114 @@ build_text(int argc, char **argv, int from)
 }
 
 static int
-resolve(const char *host, int port, struct sockaddr_in *sa)
+resolve(const char *host, const char *port, int socktype, struct sockaddr_in *sa)
 {
-	sa->sin_len	= sizeof(*sa);
-	sa->sin_family	= AF_INET;
-	sa->sin_port	= htons((uint16_t)port);
+	struct addrinfo hints = { 0 };
+	struct addrinfo *res;
+	int err;
 
-	if (gethostbyname4(host, &sa->sin_addr) < 0)
+	hints.ai_family = AF_INET;
+	hints.ai_socktype = socktype;
+
+	err = getaddrinfo(host, port, &hints, &res);
+
+	if (err != 0)
 	{
-		printf("nc: cannot resolve %s\n", host);
+		printf("nc: %s:%s: %s\n", host, port, gai_strerror(err));
 		return -1;
 	}
 
+	*sa = *(struct sockaddr_in *)res->ai_addr;
+	freeaddrinfo(res);
+
 	return 0;
+}
+
+/* Send typed lines and print what comes back until close or idle timeout. */
+static void
+interactive(int fd)
+{
+	struct pollfd pfd[2];
+	char line[256]; /* Flawfinder: ignore */
+	size_t used = 0;
+
+	pfd[0].fd = 0;
+	pfd[0].events = POLLIN;
+	pfd[1].fd = fd;
+	pfd[1].events = POLLIN;
+
+	for (;;)
+	{
+		int ready = poll(pfd, 2, IDLE_TIMEOUT_MS);
+
+		if (ready < 0)
+		{
+			fail("poll");
+		}
+
+		if (ready == 0)
+		{
+			printf("\nnc: idle timeout\n");
+			return;
+		}
+
+		if (pfd[1].revents)
+		{
+			ssize_t n = recv(fd, buffer, sizeof(buffer), 0);
+
+			if (n < 0)
+			{
+				fail("recv");
+			}
+
+			if (n == 0)
+			{
+				printf("\nnc: connection closed\n");
+				return;
+			}
+
+			write(1, buffer, (size_t)n);
+		}
+
+		if (pfd[0].revents & POLLIN)
+		{
+			char keys[64]; /* Flawfinder: ignore */
+			int n = read(0, keys, sizeof(keys)); /* Flawfinder: ignore */
+
+			for (int i = 0; i < n; i++)
+			{
+				char c = keys[i];
+
+				if (c == '\b')
+				{
+					if (used)
+					{
+						used--;
+						write(1, "\b", 1);
+					}
+
+					continue;
+				}
+
+				write(1, &c, 1);
+
+				if (used < sizeof(line))
+				{
+					line[used++] = c;
+				}
+
+				if (c == '\n' || used == sizeof(line))
+				{
+					if (send(fd, line, used, 0) != (ssize_t)used)
+					{
+						fail("send");
+					}
+
+					used = 0;
+				}
+			}
+		}
+	}
 }
 
 /* Print what arrives until the peer closes or goes quiet. */
@@ -143,7 +239,7 @@ tcp_client(int argc, char **argv)
 	int port = parse_port(argv[2]);
 	int fd;
 
-	if (port < 0 || resolve(argv[1], port, &sa) < 0)
+	if (port < 0 || resolve(argv[1], argv[2], SOCK_STREAM, &sa) < 0)
 	{
 		return 1;
 	}
@@ -162,7 +258,13 @@ tcp_client(int argc, char **argv)
 
 	printf("nc: connected to %s:%d\n", inet_ntoa(sa.sin_addr), port);
 
-	if (argc > 3)
+	if (argc == 3)
+	{
+		interactive(fd);
+		close(fd);
+		return 0;
+	}
+
 	{
 		size_t length = build_text(argc, argv, 3);
 
@@ -190,7 +292,7 @@ udp_client(int argc, char **argv)
 	ssize_t n;
 	int fd;
 
-	if (port < 0 || resolve(argv[2], port, &sa) < 0)
+	if (port < 0 || resolve(argv[2], argv[3], SOCK_DGRAM, &sa) < 0)
 	{
 		return 1;
 	}
@@ -316,7 +418,8 @@ main(int argc, char **argv)
 		return tcp_client(argc, argv);
 	}
 
-	printf("usage: nc <host> <port> [text...]\n"
+	printf("usage: nc <host> <port>            (interactive)\n"
+	       "       nc <host> <port> <text...>\n"
 	       "       nc -u <host> <port> <text...>\n"
 	       "       nc -l <port>\n");
 

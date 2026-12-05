@@ -8,7 +8,7 @@ LIBC_OBJS = $(LIBC_SRCS:.c=.o)
 
 COMMON = start.o $(LIBC_OBJS)
 
-PROGRAMS = hello shell lspci nc ifconfig
+PROGRAMS = hello shell lspci nc ifconfig nettest
 ELFS     = $(PROGRAMS:=.elf)
 
 .PHONY: all clean

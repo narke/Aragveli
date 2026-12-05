@@ -15,6 +15,10 @@
 #include <lib/c/assert.h>
 #include "frame.h"
 
+/* EBDA, VGA memory and BIOS ROMs: not RAM, never hand these out. */
+#define LEGACY_HOLE_START	0x9F000
+#define LEGACY_HOLE_END		0x100000
+
 typedef struct frame
 {
 	uint32_t address;
@@ -81,14 +85,17 @@ frame_setup(size_t ram_size,
 		frame->address = frame_address;
 
 		if (frame_address < physical_memory_start
-			|| frame_address == AP_TRAMPOLINE_BASE)
+			|| frame_address == AP_TRAMPOLINE_BASE
+			|| (frame_address >= LEGACY_HOLE_START
+			    && frame_address < LEGACY_HOLE_END))
 		{
 			action = RESERVED;
 		}
-		else if ((frame_address >= physical_memory_start)
-			&& (frame_address < vbe_mode_info->framebuffer_addr))
+		/* The image is loaded at 1 MiB; __kernel_start follows the boot code. */
+		else if ((frame_address >= LEGACY_HOLE_END)
+			&& (frame_address < *identity_mapping_end))
 		{
-			action = FREE;
+			action = KERNEL;
 		}
 		else if((frame_address >= vbe_mode_info->framebuffer_addr)
 			&& (frame_address < (vbe_mode_info->framebuffer_addr
@@ -96,18 +103,6 @@ frame_setup(size_t ram_size,
 				* vbe_mode_info->y_res)))
 		{
 			action = HARDWARE;
-		}
-		else if ((frame_address >= (vbe_mode_info->framebuffer_addr
-				+ vbe_mode_info->pitch
-				* vbe_mode_info->y_res))
-			&& (frame_address < (paddr_t)VA2PA(&__kernel_start)))
-		{
-			action = FREE;
-		}
-		else if ((frame_address >= *identity_mapping_start)
-			&& (frame_address < *identity_mapping_end))
-		{
-			action = KERNEL;
 		}
 		else
 		{
@@ -121,13 +116,14 @@ frame_setup(size_t ram_size,
 				LIST_INSERT_HEAD(&free_frames, frame, next);
 				break;
 
+			/*
+			 * A nonzero count keeps frame_alloc_contiguous(), which
+			 * scans the array rather than the free list, off them.
+			 */
+			case RESERVED:
 			case HARDWARE:
 			case KERNEL:
 				frame->ref_count = 1;
-				break;
-
-			default:
-				// Reserved frame: NOP
 				break;
 		}
 	}

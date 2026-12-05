@@ -55,6 +55,62 @@ struct pollfd
 
 typedef unsigned int nfds_t;
 
+struct iovec
+{
+	void  *iov_base;
+	size_t iov_len;
+};
+
+struct msghdr
+{
+	void         *msg_name;
+	socklen_t     msg_namelen;
+	struct iovec *msg_iov;
+	int           msg_iovlen;
+	void         *msg_control;	/* ancillary data: not supported */
+	socklen_t     msg_controllen;
+	int           msg_flags;
+};
+
+#define IOV_MAX		16	/* kernel limit per sendmsg/recvmsg */
+
+/* select() is built on poll(); fds above FD_SETSIZE can't be used. */
+#define FD_SETSIZE	32
+
+typedef struct
+{
+	uint32_t bits;
+} fd_set;
+
+#define FD_ZERO(set)		((set)->bits = 0)
+#define FD_SET(fd, set)		((set)->bits |= (1U << (fd)))
+#define FD_CLR(fd, set)		((set)->bits &= ~(1U << (fd)))
+#define FD_ISSET(fd, set)	(((set)->bits >> (fd)) & 1U)
+
+struct addrinfo
+{
+	int              ai_flags;
+	int              ai_family;
+	int              ai_socktype;
+	int              ai_protocol;
+	socklen_t        ai_addrlen;
+	struct sockaddr *ai_addr;
+	char            *ai_canonname;
+	struct addrinfo *ai_next;
+};
+
+#define AI_PASSIVE	0x01
+#define AI_CANONNAME	0x02
+#define AI_NUMERICHOST	0x04
+#define AI_NUMERICSERV	0x08
+
+#define EAI_NONAME	200
+#define EAI_SERVICE	201
+#define EAI_FAIL	202
+#define EAI_MEMORY	203
+#define EAI_FAMILY	204
+#define EAI_SOCKTYPE	205
+
 struct net_ifconfig
 {
 	uint32_t ip;		/* network byte order */
@@ -95,8 +151,13 @@ struct net_ifconfig
 #define TCP_NODELAY	0x01	/* level IPPROTO_TCP */
 
 #define MSG_PEEK	0x01
+#define MSG_TRUNC	0x04	/* msg_flags: datagram was cut */
+#define MSG_CTRUNC	0x08	/* msg_flags */
 #define MSG_DONTWAIT	0x08
 #define MSG_MORE	0x10
+
+#define FIONREAD	0x4004667fUL	/* int: bytes readable now */
+#define FIONBIO		0x8004667eUL	/* int: non-blocking on/off */
 
 #define SHUT_RD		0
 #define SHUT_WR		1
@@ -124,6 +185,7 @@ struct net_ifconfig
 #define EFAULT		14
 #define EINVAL		22
 #define EMFILE		24
+#define ENOTTY		25
 #define ENOSYS		38
 #define ENOTSOCK	88
 #define EMSGSIZE	90
@@ -162,9 +224,25 @@ int setsockopt(int fd, int level, int name, const void *val, socklen_t len);
 int getsockopt(int fd, int level, int name, void *val, socklen_t *len);
 int getsockname(int fd, struct sockaddr *addr, socklen_t *len);
 int getpeername(int fd, struct sockaddr *addr, socklen_t *len);
+ssize_t sendmsg(int fd, const struct msghdr *msg, int flags);
+ssize_t recvmsg(int fd, struct msghdr *msg, int flags);
 int poll(struct pollfd *fds, nfds_t nfds, int timeout_ms);
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+	   struct timeval *timeout);
 int fcntl(int fd, int cmd, int val);
+int ioctl(int fd, unsigned long request, void *argp);
+int dup(int fd);
+int dup2(int oldfd, int newfd);
 int close(int fd);
+
+/*
+ * IPv4 only. Results come from a small static pool (EAI_MEMORY when it runs
+ * out), so always freeaddrinfo() them.
+ */
+int getaddrinfo(const char *node, const char *service,
+		const struct addrinfo *hints, struct addrinfo **res);
+void freeaddrinfo(struct addrinfo *res);
+const char *gai_strerror(int err);
 
 /* Resolve a host name or dotted quad to an IPv4 address (network order). */
 int gethostbyname4(const char *name, struct in_addr *out);

@@ -61,6 +61,51 @@ fd_close(process_t *p, int fd)
 	return 0;
 }
 
+/*
+ * Make newfd (or the lowest free slot if newfd < 0) refer to oldfd's file.
+ * Returns the new fd, -1 if oldfd/newfd is invalid, -2 if the table is full.
+ */
+int
+fd_dup(process_t *p, int oldfd, int newfd)
+{
+	struct fd *f = fd_get(p, oldfd);
+	struct fd copy;
+
+	if (!f || newfd >= PROC_NFDS)
+	{
+		return -1;
+	}
+
+	if (newfd == oldfd)
+	{
+		return newfd;
+	}
+
+	copy = *f;
+
+	if (copy.type == FD_SOCKET)
+	{
+		ksock_ref(copy.sock);
+	}
+
+	if (newfd < 0)
+	{
+		newfd = fd_alloc(p, copy.type, copy.sock);
+
+		if (newfd < 0 && copy.type == FD_SOCKET)
+		{
+			ksock_put(copy.sock);
+		}
+
+		return newfd < 0 ? -2 : newfd;
+	}
+
+	fd_close(p, newfd);
+	p->fds[newfd] = copy;
+
+	return newfd;
+}
+
 void
 fd_inherit(process_t *child, process_t *parent)
 {

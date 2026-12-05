@@ -209,6 +209,19 @@ __vprintf(const char *fmt, va_list args)
 }
 
 void
+vbe_console_write(const char *s, size_t len)
+{
+	uint32_t flags = spinlock_lock_irqsave(&console_lock);
+
+	for (size_t i = 0; i < len; i++)
+	{
+		vbe_draw_character(s[i]);
+	}
+
+	spinlock_unlock_irqrestore(&console_lock, flags);
+}
+
+void
 vbe_console_format(const char *fmt, ...)
 {
 	va_list args;

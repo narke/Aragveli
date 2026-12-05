@@ -5,6 +5,7 @@
  * found in the LICENSE file.
  */
 
+#include <lwip/sockets.h>
 #include <lib/c/stdio.h>
 #include <lib/c/string.h>
 #include <lib/status.h>
@@ -12,6 +13,7 @@
 #include <memory/frame.h>
 #include <process/process.h>
 #include <process/thread.h>
+#include <process/poll.h>
 #include <drivers/vbe.h>
 #include <drivers/pci.h>
 #include <drivers/ps2_keyboard.h>
@@ -30,7 +32,7 @@
 #define EXEC_ARG_MAX	32
 #define EXEC_ARG_LEN	256
 #define WRITE_MAX	4096
-#define READ_MAX	4096
+#define READ_MAX	256
 #define FS_PATH_MAX	256
 
 // A system call handler receives the saved user frame and returns a value
@@ -51,9 +53,10 @@ sys_write(struct syscall_frame *frame)
 {
 	process_t *p = thread_get_current()->process;
 	int fd = (int)frame->ebx;
-	uint32_t buf = frame->ecx;
-	uint32_t len = frame->edx;
-	uint32_t i;
+	uint32_t buffer = frame->ecx;
+	uint32_t lengh = frame->edx;
+	char chunk[256]; /* Flawfinder: ignore */
+	uint32_t done;
 	struct fd *f;
 
 	if (!p)
@@ -64,25 +67,28 @@ sys_write(struct syscall_frame *frame)
 		return (uint32_t)-1;
 
 	if (f->type == FD_SOCKET)
-		return (uint32_t)ksock_write(p, f->sock, buf, len);
+		return (uint32_t)ksock_write(p, f->sock, buffer, lengh);
 
-	if (len == 0)
+	if (lengh == 0)
 		return 0;
 
-	if (!buf || len > WRITE_MAX)
+	if (!buffer || lengh > WRITE_MAX)
 		return (uint32_t)-1;
 
-	for (i = 0; i < len; i++)
+	for (done = 0; done < lengh; )
 	{
-		uint8_t c;
+		uint32_t n = lengh - done < sizeof(chunk) ? lengh - done : sizeof(chunk);
 
-		if (copy_user_byte(p->page_directory, buf + i, &c) != 0)
-			return (uint32_t)-1;
+		if (copy_from_user(p->page_directory, chunk, buffer + done, n) != 0)
+		{
+			return done ? done : (uint32_t)-1;
+		}
 
-		vbe_draw_character((char)c);
+		vbe_console_write(chunk, n);
+		done += n;
 	}
 
-	return len;
+	return lengh;
 }
 
 static uint32_t
@@ -90,9 +96,10 @@ sys_read(struct syscall_frame *frame)
 {
 	process_t *p = thread_get_current()->process;
 	int fd = (int)frame->ebx;
-	uint32_t buf = frame->ecx;
-	uint32_t len = frame->edx;
-	uint32_t i;
+	uint32_t buffer = frame->ecx;
+	uint32_t lengh = frame->edx;
+	uint8_t kbuffer[READ_MAX];
+	size_t n;
 	struct fd *f;
 
 	if (!p)
@@ -108,32 +115,28 @@ sys_read(struct syscall_frame *frame)
 
 	if (f->type == FD_SOCKET)
 	{
-		return (uint32_t)ksock_read(p, f->sock, buf, len);
+		return (uint32_t)ksock_read(p, f->sock, buffer, lengh);
 	}
 
-	if (len == 0)
+	if (lengh == 0)
 	{
 		return 0;
 	}
 
-	if (!buf || len > READ_MAX)
+	if (!buffer)
 	{
 		return (uint32_t)-1;
 	}
 
-	for (i = 0; i < len; i++)
+	/* Short reads are fine: return what was typed, as a terminal does. */
+	n = keyboard_read(kbuffer, lengh < sizeof(kbuffer) ? lengh : sizeof(kbuffer));
+
+	if (copy_to_user(p->page_directory, buffer, kbuffer, n) != 0)
 	{
-		uint8_t c;
-
-		keyboard_read(&c, 1);
-
-		if (write_user_byte(p->page_directory, buf + i, c) != 0)
-		{
-			return (uint32_t)-1;
-		}
+		return (uint32_t)-1;
 	}
 
-	return len;
+	return (uint32_t)n;
 }
 
 static uint32_t
@@ -155,6 +158,69 @@ sys_close(struct syscall_frame *frame)
 	X86_IRQs_ENABLE(flags);
 
 	return (uint32_t)ret;
+}
+
+static uint32_t
+sys_dup(struct syscall_frame *frame)
+{
+	process_t *p = thread_get_current()->process;
+	uint32_t flags;
+	int ret;
+
+	if (!p)
+	{
+		return (uint32_t)-EINVAL;
+	}
+
+	/* Replacing newfd may drop the last socket reference, which blocks. */
+	X86_IRQs_DISABLE(flags);
+	asm volatile("sti" ::: "memory");
+	ret = fd_dup(p, (int)frame->ebx, (int)frame->ecx);
+	X86_IRQs_ENABLE(flags);
+
+	if (ret == -1)
+	{
+		return (uint32_t)-EBADF;
+	}
+
+	if (ret == -2)
+	{
+		return (uint32_t)-EMFILE;
+	}
+
+	return (uint32_t)ret;
+}
+
+static uint32_t
+sys_ioctl(struct syscall_frame *frame)
+{
+	process_t *p = thread_get_current()->process;
+	uint32_t cmd = frame->ecx;
+	uint32_t argp = frame->edx;
+	struct fd *f = fd_get(p, (int)frame->ebx);
+
+	if (!f)
+	{
+		return (uint32_t)-EBADF;
+	}
+
+	if (f->type == FD_SOCKET)
+	{
+		return (uint32_t)ksock_ioctl(p, f->sock, cmd, argp);
+	}
+
+	if (cmd != (uint32_t)FIONREAD)
+	{
+		return (uint32_t)-ENOTTY;
+	}
+
+	if (write_user_u32(p->page_directory, argp,
+			   (uint32_t)keyboard_available()) != 0)
+	{
+		return (uint32_t)-EFAULT;
+	}
+
+	return 0;
 }
 
 static uint32_t
@@ -477,6 +543,9 @@ static syscall_t syscall_table[] = {
 	[SYS_PCI]    = sys_pci,
 	[SYS_NET]    = sys_net,
 	[SYS_CLOSE]  = sys_close,
+	[SYS_POLL]   = sys_poll,
+	[SYS_DUP]    = sys_dup,
+	[SYS_IOCTL]  = sys_ioctl,
 };
 
 #define SYSCALL_COUNT (sizeof(syscall_table) / sizeof(syscall_table[0]))
