@@ -90,26 +90,18 @@
 
 #define RCR_CONFIG (RCR_AAP | RCR_APM | RCR_AM | RCR_AB | RCR_WRAP)
 
-pci_device_t  pci_rtl8139_device;
-rtl8139_dev_t rtl8139_device;
-static spinlock_t tx_lock = SPINLOCK_INIT;
-static semaphore_t *tx_free;		/* free TX descriptors */
-static uint32_t tx_dirty_idx;		/* oldest descriptor still owned by the card */
-static uint32_t tx_in_flight;		/* under tx_lock */
+static rtl8139_dev_t devices[RTL8139_MAX_DEVICES];
+static int nb_devices;
 static void (*rx_notify)(void);
-static uint32_t rx_resets;
-#ifdef CONFIG_SELFTEST
-static volatile bool rx_reset_requested;
-#endif
 
 
 /* Wait (bounded) until the CMD bits in mask read back as value. */
 static bool
-cmd_wait(uint8_t mask, uint8_t value)
+cmd_wait(rtl8139_dev_t *dev, uint8_t mask, uint8_t value)
 {
 	for (int i = 0; i < RX_HANDSHAKE_POLLS; i++)
 	{
-		if ((in8(rtl8139_device.io_base + CMD) & mask) == value)
+		if ((in8(dev->io_base + CMD) & mask) == value)
 		{
 			return true;
 		}
@@ -124,53 +116,69 @@ cmd_wait(uint8_t mask, uint8_t value)
  * Only the rx thread (rtl8139_receive's caller) may call this.
  */
 static void
-rtl8139_rx_reset(uint32_t bad_status, uint32_t bad_size)
+rtl8139_rx_reset(rtl8139_dev_t *dev, uint32_t bad_status, uint32_t bad_size)
 {
-	uint16_t io = rtl8139_device.io_base;
+	uint16_t io = dev->io_base;
 	bool ok;
 
-	rx_resets++;
+	dev->rx_resets++;
 
 	out8(io + CMD, CMD_TE);
-	ok = cmd_wait(CMD_RE, 0);
+	ok = cmd_wait(dev, CMD_RE, 0);
 
 	out8(io + CMD, CMD_RE | CMD_TE);
-	ok = cmd_wait(CMD_RE | CMD_TE, CMD_RE | CMD_TE) && ok;
+	ok = cmd_wait(dev, CMD_RE | CMD_TE, CMD_RE | CMD_TE) && ok;
 
 	out32(io + RCR, RCR_CONFIG);
-	out32(io + RX_BUF, VA2PA(rtl8139_device.rx_buffer));
-	rtl8139_device.rx_buffer_idx = 0;
+	out32(io + RX_BUF, VA2PA(dev->rx_buffer));
+	dev->rx_buffer_idx = 0;
 	out16(io + RX_BUF_PTR, (uint16_t)(0 - 0x10));
 
-	kprintf("RTL8139: RX reset #%u (status 0x%x, size %u)%s\n",
-		(unsigned int)rx_resets, (unsigned int)bad_status,
-		(unsigned int)bad_size, ok ? "" : ", handshake timed out");
+	kprintf("RTL8139 en%d: RX reset #%u (status 0x%x, size %u)%s\n",
+		dev->index, (unsigned int)dev->rx_resets,
+		(unsigned int)bad_status, (unsigned int)bad_size,
+		ok ? "" : ", handshake timed out");
 }
 
 #ifdef CONFIG_SELFTEST
 void
 rtl8139_rx_reset_selftest(void)
 {
-	rx_reset_requested = true;
+	for (int i = 0; i < nb_devices; i++)
+	{
+		devices[i].rx_reset_requested = true;
+	}
 }
 #endif
 
+int
+rtl8139_count(void)
+{
+	return nb_devices;
+}
+
+rtl8139_dev_t *
+rtl8139_get(int index)
+{
+	return (index >= 0 && index < nb_devices) ? &devices[index] : NULL;
+}
+
 void
-rtl8139_receive(rtl8139_rx_handler_t deliver)
+rtl8139_receive(rtl8139_dev_t *dev, rtl8139_rx_handler_t deliver, void *arg)
 {
 #ifdef CONFIG_SELFTEST
-	if (rx_reset_requested)
+	if (dev->rx_reset_requested)
 	{
-		rx_reset_requested = false;
-		rtl8139_rx_reset(0, 0);
+		dev->rx_reset_requested = false;
+		rtl8139_rx_reset(dev, 0, 0);
 		return;
 	}
 #endif
 
-	while ((in8(rtl8139_device.io_base + CMD) & CMD_NOT_EMPTY) == 0)
+	while ((in8(dev->io_base + CMD) & CMD_NOT_EMPTY) == 0)
 	{
-		uint32_t offset = rtl8139_device.rx_buffer_idx;
-		uint32_t rx_status = *(uint32_t *)(rtl8139_device.rx_buffer + offset);
+		uint32_t offset = dev->rx_buffer_idx;
+		uint32_t rx_status = *(uint32_t *)(dev->rx_buffer + offset);
 		uint32_t rx_size = rx_status >> 16;
 		rx_status &= 0xFFFF;
 
@@ -185,16 +193,18 @@ rtl8139_receive(rtl8139_rx_handler_t deliver)
 			(rx_size < ETH_MIN_LENGTH) ||
 			(rx_size > ETH_FRAME_LEGTH + 4)) // 4-byte checksum
 		{
-			rtl8139_rx_reset(rx_status, rx_size);
+			rtl8139_rx_reset(dev, rx_status, rx_size);
 			return;
 		}
 
 		// Discard FCS
-		deliver(rtl8139_device.rx_buffer + offset + 4, rx_size - 4);
+		deliver(arg, dev->rx_buffer + offset + 4, rx_size - 4);
+		dev->rx_packets++;
+		dev->rx_bytes += rx_size - 4;
 
 		// Align on 4 bytes
-		rtl8139_device.rx_buffer_idx = ((offset + rx_size + 4 + 3) & ~3UL) % RX_RING_SIZE;
-		out16(rtl8139_device.io_base + RX_BUF_PTR, (uint16_t)(rtl8139_device.rx_buffer_idx - 0x10));
+		dev->rx_buffer_idx = ((offset + rx_size + 4 + 3) & ~3UL) % RX_RING_SIZE;
+		out16(dev->io_base + RX_BUF_PTR, (uint16_t)(dev->rx_buffer_idx - 0x10));
 	}
 }
 
@@ -210,51 +220,44 @@ rtl8139_set_rx_notify(void (*notify)(void))
  * should an interrupt ever be lost.
  */
 static void
-tx_reap(void)
+tx_reap(rtl8139_dev_t *dev)
 {
 	uint32_t reclaimed = 0;
-	uint32_t flags = spinlock_lock_irqsave(&tx_lock);
+	uint32_t flags = spinlock_lock_irqsave(&dev->tx_lock);
 
-	while (tx_in_flight > 0)
+	while (dev->tx_in_flight > 0)
 	{
-		uint32_t status = in32((uint16_t)(rtl8139_device.io_base
-				+ TX_STATUS + tx_dirty_idx * 4));
+		uint32_t status = in32((uint16_t)(dev->io_base
+				+ TX_STATUS + dev->tx_dirty_idx * 4));
 
 		if (!(status & TX_HOST_OWNS))
 		{
 			break;
 		}
 
-		tx_dirty_idx = (tx_dirty_idx + 1) % NB_TX_DESCRIPTORS;
-		tx_in_flight--;
+		dev->tx_dirty_idx = (dev->tx_dirty_idx + 1) % NB_TX_DESCRIPTORS;
+		dev->tx_in_flight--;
 		reclaimed++;
 	}
 
-	spinlock_unlock_irqrestore(&tx_lock, flags);
+	spinlock_unlock_irqrestore(&dev->tx_lock, flags);
 
 	while (reclaimed--)
 	{
-		semaphore_up(tx_free);
+		semaphore_up(dev->tx_free);
 	}
 }
 
 static void
-handle_tx(void)
+card_interrupt(rtl8139_dev_t *dev)
 {
-	tx_reap();
-}
-
-static void
-packet_handler(int number)
-{
-	(void)number;
-	uint16_t status = in16(rtl8139_device.io_base + ISR);
+	uint16_t status = in16(dev->io_base + ISR);
 
 	if (!status)
 		return;
 
 	// Acknowledge
-	out16(rtl8139_device.io_base + ISR, status);
+	out16(dev->io_base + ISR, status);
 
 	// Draining the ring (moving CAPR) is also how the card recovers from
 	// an overflow.
@@ -268,32 +271,46 @@ packet_handler(int number)
 
 	if (status & (TX_OK | TX_ERR))
 	{
-		handle_tx();
+		tx_reap(dev);
+	}
+}
+
+/* PCI INTx lines can be shared: poll every card wired to this one. */
+static void
+packet_handler(int number)
+{
+	for (int i = 0; i < nb_devices; i++)
+	{
+		if (devices[i].irq == (uint8_t)number)
+		{
+			card_interrupt(&devices[i]);
+		}
 	}
 }
 
 static void
-read_mac_address(void)
+read_mac_address(rtl8139_dev_t *dev)
 {
-	uint32_t mac_part1 = in32(rtl8139_device.io_base + 0x00);
-	uint16_t mac_part2 = in16(rtl8139_device.io_base + 0x04);
+	uint32_t mac_part1 = in32(dev->io_base + 0x00);
+	uint16_t mac_part2 = in16(dev->io_base + 0x04);
 
-	rtl8139_device.mac_addr[0] = (uint8_t)(mac_part1 >> 0);
-	rtl8139_device.mac_addr[1] = (uint8_t)(mac_part1 >> 8);
-	rtl8139_device.mac_addr[2] = (uint8_t)(mac_part1 >> 16);
-	rtl8139_device.mac_addr[3] = (uint8_t)(mac_part1 >> 24);
+	dev->mac_addr[0] = (uint8_t)(mac_part1 >> 0);
+	dev->mac_addr[1] = (uint8_t)(mac_part1 >> 8);
+	dev->mac_addr[2] = (uint8_t)(mac_part1 >> 16);
+	dev->mac_addr[3] = (uint8_t)(mac_part1 >> 24);
 
-	rtl8139_device.mac_addr[4] = (uint8_t)(mac_part2 >> 0);
-	rtl8139_device.mac_addr[5] = (uint8_t)(mac_part2 >> 8);
+	dev->mac_addr[4] = (uint8_t)(mac_part2 >> 0);
+	dev->mac_addr[5] = (uint8_t)(mac_part2 >> 8);
 
 	vbe_set_color(NORMAL_YELLOW);
-	kprintf("MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n",
-			rtl8139_device.mac_addr[0],
-			rtl8139_device.mac_addr[1],
-			rtl8139_device.mac_addr[2],
-			rtl8139_device.mac_addr[3],
-			rtl8139_device.mac_addr[4],
-			rtl8139_device.mac_addr[5]);
+	kprintf("en%d MAC address: %02x:%02x:%02x:%02x:%02x:%02x\n",
+			dev->index,
+			dev->mac_addr[0],
+			dev->mac_addr[1],
+			dev->mac_addr[2],
+			dev->mac_addr[3],
+			dev->mac_addr[4],
+			dev->mac_addr[5]);
 }
 
 /*
@@ -301,34 +318,39 @@ read_mac_address(void)
  * from thread context.
  */
 ssize_t
-send_packet(const void *data, size_t length)
+send_packet(rtl8139_dev_t *dev, const void *data, size_t length)
 {
 	uint32_t flags;
 	uint8_t *buffer;
 
-	if (tx_free == NULL || length > TX_BUFFER_SIZE)
+	if (dev == NULL || dev->tx_free == NULL || length > TX_BUFFER_SIZE)
 	{
 		return -1;
 	}
 
-	if (semaphore_down_timeout(tx_free, TX_TIMEOUT_MS) != 0)
+	if (semaphore_down_timeout(dev->tx_free, TX_TIMEOUT_MS) != 0)
 	{
-		tx_reap();
+		tx_reap(dev);
 
-		if (!semaphore_trydown(tx_free))
+		if (!semaphore_trydown(dev->tx_free))
 		{
-			kprintf("RTL8139: TX timeout, frame dropped.\n");
+			flags = spinlock_lock_irqsave(&dev->tx_lock);
+			dev->tx_dropped++;
+			spinlock_unlock_irqrestore(&dev->tx_lock, flags);
+			kprintf("RTL8139 en%d: TX timeout, frame dropped.\n",
+				dev->index);
 			return -1;
 		}
 	}
 
-	flags = spinlock_lock_irqsave(&tx_lock);
+	flags = spinlock_lock_irqsave(&dev->tx_lock);
 
 	// The free descriptor is always the one after the in-flight ones.
-	buffer = rtl8139_device.tx_buffer
-		+ (TX_BUFFER_SIZE * rtl8139_device.tx_buffer_idx);
+	buffer = dev->tx_buffer + (TX_BUFFER_SIZE * dev->tx_buffer_idx);
 
 	memcpy_s(buffer, TX_BUFFER_SIZE, data, length);
+	dev->tx_packets++;
+	dev->tx_bytes += length;
 
 	// Padding
 	while (length < ETH_MIN_LENGTH)
@@ -336,124 +358,163 @@ send_packet(const void *data, size_t length)
 		buffer[length++] = '\0';
 	}
 
-	tx_in_flight++;
+	dev->tx_in_flight++;
 
 	// Move TX buffer's content to the internal transmission FIFO
 	// and then to PCI bus.
-	out32((uint16_t)(rtl8139_device.io_base + TX_STATUS + rtl8139_device.tx_buffer_idx * 4),
+	out32((uint16_t)(dev->io_base + TX_STATUS + dev->tx_buffer_idx * 4),
 			((TX_FIFO_THRESHOLD << 11) & 0x003F0000) | length);
 
 	// Select a new descriptor for future transmission.
-	rtl8139_device.tx_buffer_idx = (rtl8139_device.tx_buffer_idx + 1) % NB_TX_DESCRIPTORS;
+	dev->tx_buffer_idx = (dev->tx_buffer_idx + 1) % NB_TX_DESCRIPTORS;
 
-	spinlock_unlock_irqrestore(&tx_lock, flags);
+	spinlock_unlock_irqrestore(&dev->tx_lock, flags);
 
 	return (ssize_t)length;
 }
 
-void
-rtl8139_setup(void)
+static bool
+rtl8139_init_one(rtl8139_dev_t *dev, const pci_device_t *pci)
 {
-	// Get RTL8139 PCI device
-	pci_rtl8139_device = pci_device_lookup(RTL8139_VENDOR_ID,
-			RTL8139_DEVICE_ID);
-
-	if (pci_rtl8139_device.vendor_id == 0 && pci_rtl8139_device.device_id == 0)
-		return;
+	dev->pci = *pci;
+	spinlock_init(&dev->tx_lock);
 
 	// 1. Enable PCI Bus Mastering (allows DMA)
-	uint32_t cmd_register = pci_config_read_dword(pci_rtl8139_device.bus,
-			pci_rtl8139_device.slot, pci_rtl8139_device.func, 0x4);
+	uint32_t cmd_register = pci_config_read_dword(pci->bus,
+			pci->slot, pci->func, 0x4);
 	cmd_register |= (1 << 2);
-	pci_config_write_dword(pci_rtl8139_device.bus, pci_rtl8139_device.slot,
-			pci_rtl8139_device.func, 0x4, cmd_register);
+	pci_config_write_dword(pci->bus, pci->slot, pci->func, 0x4,
+			cmd_register);
 
 	// Set current TSAD
-	rtl8139_device.tx_buffer_idx = 0;
-	tx_dirty_idx = 0;
-	tx_in_flight = 0;
+	dev->tx_buffer_idx = 0;
+	dev->tx_dirty_idx = 0;
+	dev->tx_in_flight = 0;
 
 	// 2. Get the I/O base address
-	uint32_t io_base = pci_config_read_dword(
-			pci_rtl8139_device.bus,
-			pci_rtl8139_device.slot,
-			pci_rtl8139_device.func,
-			0x10
-	);
+	uint32_t io_base = pci_config_read_dword(pci->bus, pci->slot,
+			pci->func, 0x10);
 
-	rtl8139_device.io_base = (uint16_t)(io_base & (~0x3UL));
+	dev->io_base = (uint16_t)(io_base & (~0x3UL));
 
 	// 3. Power on the device
-	out8(rtl8139_device.io_base + CONFIG_1, 0x0);
+	out8(dev->io_base + CONFIG_1, 0x0);
 
 	// 4. Software reset
-	out8(rtl8139_device.io_base + CMD, 0x10);
+	out8(dev->io_base + CMD, 0x10);
 
-	while ((in8(rtl8139_device.io_base + CMD) & 0x10) != 0)
+	while ((in8(dev->io_base + CMD) & 0x10) != 0)
 	{
 		/* Wait for RST to be done */
 	}
 
 	// 5. Init the receive buffer
-	rtl8139_device.rx_buffer = malloc(RX_BUFFER_LENGTH);
+	dev->rx_buffer = malloc(RX_BUFFER_LENGTH);
 
-	if (!rtl8139_device.rx_buffer)
+	if (!dev->rx_buffer)
 	{
-		return;
+		return false;
 	}
 
-	memset(rtl8139_device.rx_buffer, 0x0, RX_BUFFER_LENGTH);
-	out32(rtl8139_device.io_base + RX_BUF, VA2PA(rtl8139_device.rx_buffer));
-	out32(rtl8139_device.io_base + RX_BUF_PTR, 0);
-	out32(rtl8139_device.io_base + RX_BUF_ADDR, 0);
+	memset(dev->rx_buffer, 0x0, RX_BUFFER_LENGTH);
+	out32(dev->io_base + RX_BUF, VA2PA(dev->rx_buffer));
+	out32(dev->io_base + RX_BUF_PTR, 0);
+	out32(dev->io_base + RX_BUF_ADDR, 0);
 
-	rtl8139_device.rx_buffer_idx = 0;
+	dev->rx_buffer_idx = 0;
 
 	// and Tx buffer DMA addresses
-	rtl8139_device.tx_buffer = malloc(TX_BUFFER_SIZE * NB_TX_DESCRIPTORS);
+	dev->tx_buffer = malloc(TX_BUFFER_SIZE * NB_TX_DESCRIPTORS);
 
-	if (!rtl8139_device.tx_buffer)
+	if (!dev->tx_buffer)
 	{
-		free(rtl8139_device.rx_buffer);
-		rtl8139_device.rx_buffer = NULL;
-		return;
+		free(dev->rx_buffer);
+		dev->rx_buffer = NULL;
+		return false;
 	}
 
 	for (uint16_t i = 0; i < NB_TX_DESCRIPTORS; i++)
 	{
-		out32((uint16_t)(rtl8139_device.io_base + TX_ADDRESS + (i * 4)),
-				VA2PA(rtl8139_device.tx_buffer + (TX_BUFFER_SIZE * i)));
+		out32((uint16_t)(dev->io_base + TX_ADDRESS + (i * 4)),
+				VA2PA(dev->tx_buffer + (TX_BUFFER_SIZE * i)));
 	}
 
-	tx_free = semaphore_create(NB_TX_DESCRIPTORS);
+	dev->tx_free = semaphore_create(NB_TX_DESCRIPTORS);
 
-	if (!tx_free)
+	if (!dev->tx_free)
 	{
-		free(rtl8139_device.tx_buffer);
-		free(rtl8139_device.rx_buffer);
-		rtl8139_device.tx_buffer = NULL;
-		rtl8139_device.rx_buffer = NULL;
-		return;
+		free(dev->tx_buffer);
+		free(dev->rx_buffer);
+		dev->tx_buffer = NULL;
+		dev->rx_buffer = NULL;
+		return false;
 	}
+
+	dev->irq = (uint8_t)(pci_config_read_dword(pci->bus, pci->slot,
+			pci->func, 0x3c) & 0xff);
 
 	// 6. Set IMR + ISR, enable some interrupts
-	out16(rtl8139_device.io_base + IMR, RX_OK | RX_ERR | TX_OK | TX_ERR
+	out16(dev->io_base + IMR, RX_OK | RX_ERR | TX_OK | TX_ERR
 			| RX_OVERFLOW | RX_FIFO_OVERFLOW);
 
 	// 7. Set RCR (Receive Configuration Register)
-	out32(rtl8139_device.io_base + RCR, RCR_CONFIG);
+	out32(dev->io_base + RCR, RCR_CONFIG);
 
 	// 8. Enable RX and TX
-	out32(rtl8139_device.io_base + RX_MISSED, 0x0);
-	out8(rtl8139_device.io_base + CMD, 0x0c); // Sets the RE and TE bits high
+	out32(dev->io_base + RX_MISSED, 0x0);
+	out8(dev->io_base + CMD, 0x0c); // Sets the RE and TE bits high
 
-	// 9. Register IRQ handler
-	uint32_t irq_number = pci_config_read_dword(pci_rtl8139_device.bus,
-			pci_rtl8139_device.slot, pci_rtl8139_device.func, 0x3c) & 0xff;
-
-	x86_irq_set_routine(irq_number, packet_handler);
-
-	IoApicEnablePciIrq((uint8_t)irq_number);
-
-	read_mac_address();
+	read_mac_address(dev);
+	return true;
 }
+
+void
+rtl8139_setup(void)
+{
+	pci_device_t pci[16];
+	uint8_t count;
+
+	pci_devices_copy(pci, &count);
+
+	for (uint8_t i = 0; i < count && nb_devices < RTL8139_MAX_DEVICES; i++)
+	{
+		rtl8139_dev_t *dev = &devices[nb_devices];
+
+		if (pci[i].vendor_id != RTL8139_VENDOR_ID
+		    || pci[i].device_id != RTL8139_DEVICE_ID)
+		{
+			continue;
+		}
+
+		memset(dev, 0, sizeof(*dev));
+		dev->index = nb_devices;
+
+		if (rtl8139_init_one(dev, &pci[i]))
+		{
+			nb_devices++;
+		}
+	}
+
+	// 9. Register IRQ handlers, once per line, after every card is listed.
+	for (int i = 0; i < nb_devices; i++)
+	{
+		uint8_t irq = devices[i].irq;
+		x86_irq_handler_t current = x86_irq_get_routine(irq);
+
+		if (current == packet_handler)
+		{
+			continue;
+		}
+
+		if (current != NULL)
+		{
+			kprintf("RTL8139 en%d: IRQ %u already taken\n", i,
+				(unsigned int)irq);
+			continue;
+		}
+
+		x86_irq_set_routine(irq, packet_handler);
+		IoApicEnablePciIrq(irq);
+	}
+}
+

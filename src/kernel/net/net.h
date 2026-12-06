@@ -1,9 +1,9 @@
 #pragma once
 
-struct netif;
+#include <lib/c/stdbool.h>
 
 void net_setup(void);
 void net_wakeup(void);
 
-/* NULL until the stack and interface are up. */
-struct netif *net_default_netif(void);
+/* False until the stack and at least one card are up. */
+bool net_ready(void);

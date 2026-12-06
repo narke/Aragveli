@@ -64,7 +64,9 @@ void sys_mark_tcpip_thread(void);
 #define LWIP_NETIF_LOOPBACK        1
 #define LWIP_HAVE_LOOPIF           1
 #define LWIP_LOOPBACK_MAX_PBUFS    32   /* cap queued loopback pbufs */
-#define LWIP_STATS                 0
+#define LWIP_STATS                 1
+#define LWIP_STATS_LARGE           1	/* 32-bit counters */
+#define LWIP_STATS_DISPLAY         0
 
 /* Room to fragment and reassemble a 64 KB UDP datagram (45 fragments). */
 #define IP_FRAG                    1

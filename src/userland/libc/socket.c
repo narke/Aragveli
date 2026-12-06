@@ -33,6 +33,7 @@
 #define NET_FCNTL	17
 #define NET_SENDMSG	18
 #define NET_RECVMSG	19
+#define NET_STATS	20
 
 int errno;
 
@@ -592,9 +593,15 @@ gai_strerror(int err)
 }
 
 int
-ifconfig_get(struct net_ifconfig *info)
+ifconfig_get(int index, struct net_ifconfig *info)
 {
-	return net_call(NET_IFCONFIG, U(info), 0, 0, 0, 0, 0);
+	return net_call(NET_IFCONFIG, (uint32_t)index, U(info), 0, 0, 0, 0);
+}
+
+int
+netstat_get(struct net_stats *stats)
+{
+	return net_call(NET_STATS, U(stats), 0, 0, 0, 0, 0);
 }
 
 uint16_t
@@ -718,6 +725,7 @@ strerror(int err)
 		case EAGAIN:		return "try again";
 		case ENOMEM:		return "out of memory";
 		case EFAULT:		return "bad address";
+		case ENODEV:		return "no such device";
 		case EINVAL:		return "invalid argument";
 		case EMFILE:		return "too many open files";
 		case ENOTTY:		return "inappropriate ioctl";

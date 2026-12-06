@@ -12,6 +12,9 @@
 #include <lwip/netif.h>
 #include <lwip/tcpip.h>
 #include <lwip/priv/sockets_priv.h>
+#include <lwip/stats.h>
+#include <drivers/rtl8139.h>
+#include <net/port/rtl8139_netif.h>
 #include <lib/c/stdlib.h>
 #include <lib/c/string.h>
 #include <lib/c/stdbool.h>
@@ -679,13 +682,64 @@ net_gethostbyname(process_t *p, uint32_t uname, uint32_t user_address)
 	return 0;
 }
 
-static int
-net_ifconfig(process_t *p, uint32_t uinfo)
+/* Cards are named after their probe order; lwIP's num is shared with lo. */
+static void
+ifconfig_fill(struct netif *nif, struct net_ifconfig *info)
 {
-	struct netif *nif = net_default_netif();
-	struct net_ifconfig info;
+	info->ip = ip4_addr_get_u32(netif_ip4_addr(nif));
+	info->netmask = ip4_addr_get_u32(netif_ip4_netmask(nif));
+	info->gateway = ip4_addr_get_u32(netif_ip4_gw(nif));
 
-	if (!nif)
+	memcpy_s(info->mac, sizeof(info->mac), nif->hwaddr, sizeof(info->mac));
+
+	info->up = netif_is_up(nif) ? 1 : 0;
+	info->link_up = netif_is_link_up(nif) ? 1 : 0;
+	info->is_default = (nif == netif_default) ? 1 : 0;
+	info->mtu = nif->mtu;
+
+	info->name[0] = nif->name[0];
+	info->name[1] = nif->name[1];
+
+	if (rtl8139_netif_is_card(nif))
+	{
+		rtl8139_dev_t *dev = nif->state;
+		uint32_t flags = spinlock_lock_irqsave(&dev->tx_lock);
+
+		info->name[2] = (char)('0' + dev->index);
+		info->rx_packets = dev->rx_packets;
+		info->rx_bytes = dev->rx_bytes;
+		info->tx_packets = dev->tx_packets;
+		info->tx_bytes = dev->tx_bytes;
+		info->tx_dropped = dev->tx_dropped;
+		spinlock_unlock_irqrestore(&dev->tx_lock, flags);
+	}
+	else
+	{
+		info->name[2] = (char)('0' + nif->num % 10);
+	}
+}
+
+/* lwIP lists netifs newest first; order cards by index, others after. */
+static uint32_t
+ifconfig_rank(struct netif *nif)
+{
+	if (rtl8139_netif_is_card(nif))
+	{
+		return (uint32_t)((rtl8139_dev_t *)nif->state)->index;
+	}
+
+	return RTL8139_MAX_DEVICES + nif->num;
+}
+
+static int
+net_ifconfig(process_t *p, uint32_t index, uint32_t uinfo)
+{
+	struct net_ifconfig info;
+	struct netif *nif;
+	struct netif *pick = NULL;
+	uint32_t below;
+
+	if (!net_ready())
 	{
 		return -ENETDOWN;
 	}
@@ -694,18 +748,105 @@ net_ifconfig(process_t *p, uint32_t uinfo)
 
 	LOCK_TCPIP_CORE();
 
-	info.ip = ip4_addr_get_u32(netif_ip4_addr(nif));
-	info.netmask = ip4_addr_get_u32(netif_ip4_netmask(nif));
-	info.gateway = ip4_addr_get_u32(netif_ip4_gw(nif));
+	/* The netif with exactly index others ranked before it. */
+	NETIF_FOREACH(nif)
+	{
+		struct netif *other;
 
-	memcpy_s(info.mac, sizeof(info.mac), nif->hwaddr, sizeof(info.mac));
+		below = 0;
 
-	info.up = netif_is_up(nif) ? 1 : 0;
-	info.link_up = netif_is_link_up(nif) ? 1 : 0;
+		NETIF_FOREACH(other)
+		{
+			if (ifconfig_rank(other) < ifconfig_rank(nif))
+			{
+				below++;
+			}
+		}
+
+		if (below == index)
+		{
+			pick = nif;
+			break;
+		}
+	}
+
+	if (pick != NULL)
+	{
+		ifconfig_fill(pick, &info);
+	}
 
 	UNLOCK_TCPIP_CORE();
 
+	if (pick == NULL)
+	{
+		return -ENODEV;
+	}
+
 	if (copy_to_user(p->page_directory, uinfo, &info, sizeof(info)) != 0)
+	{
+		return -EFAULT;
+	}
+
+	return 0;
+}
+
+static void
+proto_stats_copy(struct net_proto_stats *out, const struct stats_proto *in)
+{
+	out->xmit = in->xmit;
+	out->recv = in->recv;
+	out->fw = in->fw;
+	out->drop = in->drop;
+	out->chkerr = in->chkerr;
+	out->lenerr = in->lenerr;
+	out->memerr = in->memerr;
+	out->rterr = in->rterr;
+	out->proterr = in->proterr;
+	out->opterr = in->opterr;
+	out->err = in->err;
+	out->cachehit = in->cachehit;
+}
+
+static void
+sys_stats_copy(struct net_sys_stats *out, const struct stats_syselem *in)
+{
+	out->used = in->used;
+	out->max = in->max;
+	out->err = in->err;
+}
+
+static int
+net_stats(process_t *p, uint32_t ustats)
+{
+	struct net_stats st;
+	SYS_ARCH_DECL_PROTECT(lev);
+
+	memset(&st, 0, sizeof(st));
+
+	LOCK_TCPIP_CORE();
+
+	proto_stats_copy(&st.link, &lwip_stats.link);
+	proto_stats_copy(&st.etharp, &lwip_stats.etharp);
+	proto_stats_copy(&st.ip, &lwip_stats.ip);
+	proto_stats_copy(&st.ip_frag, &lwip_stats.ip_frag);
+	proto_stats_copy(&st.icmp, &lwip_stats.icmp);
+	proto_stats_copy(&st.udp, &lwip_stats.udp);
+	proto_stats_copy(&st.tcp, &lwip_stats.tcp);
+
+	st.heap_avail = lwip_stats.mem.avail;
+	st.heap_used = lwip_stats.mem.used;
+	st.heap_max = lwip_stats.mem.max;
+	st.heap_err = lwip_stats.mem.err;
+
+	UNLOCK_TCPIP_CORE();
+
+	SYS_ARCH_PROTECT(lev);
+	sys_stats_copy(&st.sem, &lwip_stats.sys.sem);
+	sys_stats_copy(&st.mutex, &lwip_stats.sys.mutex);
+	sys_stats_copy(&st.mbox, &lwip_stats.sys.mbox);
+	SYS_ARCH_UNPROTECT(lev);
+
+	if (copy_to_user(p->page_directory, ustats, &st, sizeof(st)) != 0)
 	{
 		return -EFAULT;
 	}
@@ -726,7 +867,7 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 
 	/* Every op but these takes a socket fd as a[0]. */
 	if (op != NET_SOCKET && op != NET_POLL && op != NET_GETHOSTBYNAME
-	    && op != NET_IFCONFIG)
+	    && op != NET_IFCONFIG && op != NET_STATS)
 	{
 		sock = lookup(p, a[0]);
 
@@ -903,7 +1044,10 @@ net_dispatch(process_t *p, uint32_t op, const uint32_t *a)
 			return net_gethostbyname(p, a[0], a[1]);
 
 		case NET_IFCONFIG:
-			return net_ifconfig(p, a[0]);
+			return net_ifconfig(p, a[0], a[1]);
+
+		case NET_STATS:
+			return net_stats(p, a[0]);
 
 		case NET_FCNTL:
 			r = lwip_fcntl(s, (int)a[1], (int)a[2]);

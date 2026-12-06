@@ -15,9 +15,10 @@
 
 #include "net.h"
 
-static struct netif rtl_netif;
+static struct netif nifs[RTL8139_MAX_DEVICES];
+static int nb_nifs;
 static semaphore_t *net_sem;
-static volatile bool net_ready;
+static volatile bool ready;
 
 void
 net_wakeup(void)
@@ -28,18 +29,31 @@ net_wakeup(void)
 	}
 }
 
-struct netif *
-net_default_netif(void)
+bool
+net_ready(void)
 {
-	return net_ready ? &rtl_netif : NULL;
+	return ready;
 }
 
+/* Runs in the tcpip thread. The first card to get a lease becomes default. */
 static void
 status_changed(struct netif *netif)
 {
-	kprintf("IP address: %s\n", ip4addr_ntoa(netif_ip4_addr(netif)));
+	rtl8139_dev_t *dev = netif->state;
+	bool has_addr = !ip4_addr_isany_val(*netif_ip4_addr(netif));
+
+	kprintf("en%d IP address: %s\n", dev->index,
+		ip4addr_ntoa(netif_ip4_addr(netif)));
 	kprintf(" mask %s\n", ip4addr_ntoa(netif_ip4_netmask(netif)));
 	kprintf(" gw %s\n", ip4addr_ntoa(netif_ip4_gw(netif)));
+
+	if (has_addr && netif_default != netif
+	    && (netif_default == NULL
+		|| ip4_addr_isany_val(*netif_ip4_addr(netif_default))))
+	{
+		netif_set_default(netif);
+		kprintf("en%d is the default route\n", dev->index);
+	}
 }
 
 #ifdef CONFIG_SELFTEST
@@ -64,6 +78,7 @@ tcpip_ready(void *arg)
 	semaphore_up((semaphore_t *)arg);
 }
 
+/* One thread drains every card; any card's interrupt wakes it. */
 static void
 rx_thread(uint32_t arg)
 {
@@ -72,7 +87,11 @@ rx_thread(uint32_t arg)
 	for (;;)
 	{
 		semaphore_down(net_sem);
-		rtl8139_netif_poll();
+
+		for (int i = 0; i < nb_nifs; i++)
+		{
+			rtl8139_netif_poll(&nifs[i]);
+		}
 	}
 }
 
@@ -80,8 +99,7 @@ rx_thread(uint32_t arg)
 static void
 net_init_thread(uint32_t arg)
 {
-	semaphore_t *ready = semaphore_create(0);
-	struct netif *added;
+	semaphore_t *tcpip_up = semaphore_create(0);
 
 	(void)arg;
 
@@ -89,34 +107,46 @@ net_init_thread(uint32_t arg)
 	test_semaphore_timeout();
 #endif
 
-	tcpip_init(tcpip_ready, ready);
-	semaphore_down(ready);
-	semaphore_destroy(ready);
+	tcpip_init(tcpip_ready, tcpip_up);
+	semaphore_down(tcpip_up);
+	semaphore_destroy(tcpip_up);
 
 	LOCK_TCPIP_CORE();
-	added = netif_add(&rtl_netif, NULL, NULL, NULL, NULL,
-			  rtl8139_netif_init, tcpip_input);
 
-	if (added != NULL)
+	for (int i = 0; i < rtl8139_count(); i++)
+	{
+		if (netif_add(&nifs[nb_nifs], NULL, NULL, NULL, rtl8139_get(i),
+			      rtl8139_netif_init, tcpip_input) != NULL)
+		{
+			nb_nifs++;
+		}
+	}
+
+	if (nb_nifs > 0)
 	{
 		/* Receive before DHCP starts so the first reply is not missed. */
 		rtl8139_set_rx_notify(net_wakeup);
 		thread_kernel_create("net-rx", rx_thread, NULL);
 
-		netif_set_status_callback(&rtl_netif, status_changed);
-		netif_set_default(&rtl_netif);
-		netif_set_up(&rtl_netif);
-		dhcp_start(&rtl_netif);
+		netif_set_default(&nifs[0]);
+
+		for (int i = 0; i < nb_nifs; i++)
+		{
+			netif_set_status_callback(&nifs[i], status_changed);
+			netif_set_up(&nifs[i]);
+			dhcp_start(&nifs[i]);
+		}
 	}
+
 	UNLOCK_TCPIP_CORE();
 
-	if (added == NULL)
+	if (nb_nifs == 0)
 	{
 		kprintf("net: no usable network interface\n");
 		return;
 	}
 
-	net_ready = true;
+	ready = true;
 
 #ifdef CONFIG_SELFTEST
 	echo_server_start();

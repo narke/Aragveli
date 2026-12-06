@@ -1,4 +1,5 @@
 #include <lwip/sys.h>
+#include <lwip/stats.h>
 #include <lwip/tcpip.h>
 #include <lib/status.h>
 #include <lib/c/stdlib.h>
@@ -11,6 +12,16 @@
 
 #define DEFAULT_MBOX_SIZE 16
 #define NO_OWNER 0xffffffffUL
+
+/* sys objects come and go on any thread: the counters need the lock. */
+#define SYS_STAT(stmt)					\
+	do						\
+	{						\
+		SYS_ARCH_DECL_PROTECT(lev);		\
+		SYS_ARCH_PROTECT(lev);			\
+		stmt;					\
+		SYS_ARCH_UNPROTECT(lev);		\
+	} while (0)
 
 extern volatile uint32_t g_pit_ticks;
 
@@ -91,7 +102,14 @@ sys_sem_new(sys_sem_t *sem, u8_t count)
 {
 	sem->sem = semaphore_create(count);
 
-	return sem->sem ? ERR_OK : ERR_MEM;
+	if (!sem->sem)
+	{
+		SYS_STAT(SYS_STATS_INC(sem.err));
+		return ERR_MEM;
+	}
+
+	SYS_STAT(SYS_STATS_INC_USED(sem));
+	return ERR_OK;
 }
 
 void
@@ -99,6 +117,7 @@ sys_sem_free(sys_sem_t *sem)
 {
 	semaphore_destroy(sem->sem);
 	sem->sem = NULL;
+	SYS_STAT(SYS_STATS_DEC(sem.used));
 }
 
 void
@@ -129,7 +148,14 @@ sys_mutex_new(sys_mutex_t *mutex)
 {
 	mutex->mtx = mutex_create();
 
-	return mutex->mtx ? ERR_OK : ERR_MEM;
+	if (!mutex->mtx)
+	{
+		SYS_STAT(SYS_STATS_INC(mutex.err));
+		return ERR_MEM;
+	}
+
+	SYS_STAT(SYS_STATS_INC_USED(mutex));
+	return ERR_OK;
 }
 
 void
@@ -137,6 +163,7 @@ sys_mutex_free(sys_mutex_t *mutex)
 {
 	mutex_destroy(mutex->mtx);
 	mutex->mtx = NULL;
+	SYS_STAT(SYS_STATS_DEC(mutex.used));
 }
 
 void
@@ -174,6 +201,7 @@ sys_mbox_new(sys_mbox_t *mbox, int size)
 
 	if (!mb)
 	{
+		SYS_STAT(SYS_STATS_INC(mbox.err));
 		return ERR_MEM;
 	}
 
@@ -195,6 +223,7 @@ sys_mbox_new(sys_mbox_t *mbox, int size)
 
 		free(mb->slots);
 		free(mb);
+		SYS_STAT(SYS_STATS_INC(mbox.err));
 		return ERR_MEM;
 	}
 
@@ -204,6 +233,7 @@ sys_mbox_new(sys_mbox_t *mbox, int size)
 	spinlock_init(&mb->lock);
 	*mbox = mb;
 
+	SYS_STAT(SYS_STATS_INC_USED(mbox));
 	return ERR_OK;
 }
 
@@ -217,6 +247,7 @@ sys_mbox_free(sys_mbox_t *mbox)
 	free(mb->slots);
 	free(mb);
 	*mbox = NULL;
+	SYS_STAT(SYS_STATS_DEC(mbox.used));
 }
 
 /* Caller owns a not_full token. */

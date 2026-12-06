@@ -24,21 +24,51 @@ struct syscall_frame;
 #define NET_GETPEERNAME	13	/* fd, addr, &addrlen */
 #define NET_POLL	14	/* reserved: poll() is SYS_POLL */
 #define NET_GETHOSTBYNAME 15	/* name, &ipv4 (network order) */
-#define NET_IFCONFIG	16	/* struct net_ifconfig * */
+#define NET_IFCONFIG	16	/* index, struct net_ifconfig * */
 #define NET_FCNTL	17	/* fd, cmd, val */
 #define NET_SENDMSG	18	/* fd, msghdr, flags */
 #define NET_RECVMSG	19	/* fd, msghdr, flags */
+#define NET_STATS	20	/* struct net_stats * */
 
 #define NET_MAX_ARGS	6
 
 struct net_ifconfig
 {
+	char     name[8];	/* "en0", "lo0" */
 	uint32_t ip;		/* network byte order */
 	uint32_t netmask;
 	uint32_t gateway;
 	uint8_t  mac[6];
 	uint8_t  up;
 	uint8_t  link_up;
+	uint8_t  is_default;
+	uint8_t  pad;
+	uint16_t mtu;
+	uint32_t rx_packets;	/* driver counters; 0 for loopback */
+	uint32_t tx_packets;
+	uint32_t rx_bytes;
+	uint32_t tx_bytes;
+	uint32_t tx_dropped;
+};
+
+struct net_proto_stats
+{
+	uint32_t xmit, recv, fw, drop;
+	uint32_t chkerr, lenerr, memerr, rterr;
+	uint32_t proterr, opterr, err, cachehit;
+};
+
+struct net_sys_stats
+{
+	uint32_t used, max, err;
+};
+
+/* Stable user copy of lwip_stats; layout must match libc/socket.h. */
+struct net_stats
+{
+	struct net_proto_stats link, etharp, ip, ip_frag, icmp, udp, tcp;
+	uint32_t heap_avail, heap_used, heap_max, heap_err;
+	struct net_sys_stats sem, mutex, mbox;
 };
 
 void ksock_ref(struct ksock *sock);

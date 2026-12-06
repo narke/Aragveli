@@ -111,14 +111,43 @@ struct addrinfo
 #define EAI_FAMILY	204
 #define EAI_SOCKTYPE	205
 
+/* Layouts match the kernel's net/socket.h. */
 struct net_ifconfig
 {
+	char     name[8];	/* "en0", "lo0" */
 	uint32_t ip;		/* network byte order */
 	uint32_t netmask;
 	uint32_t gateway;
 	uint8_t  mac[6];
 	uint8_t  up;
 	uint8_t  link_up;
+	uint8_t  is_default;
+	uint8_t  pad;
+	uint16_t mtu;
+	uint32_t rx_packets;	/* 0 for loopback */
+	uint32_t tx_packets;
+	uint32_t rx_bytes;
+	uint32_t tx_bytes;
+	uint32_t tx_dropped;
+};
+
+struct net_proto_stats
+{
+	uint32_t xmit, recv, fw, drop;
+	uint32_t chkerr, lenerr, memerr, rterr;
+	uint32_t proterr, opterr, err, cachehit;
+};
+
+struct net_sys_stats
+{
+	uint32_t used, max, err;
+};
+
+struct net_stats
+{
+	struct net_proto_stats link, etharp, ip, ip_frag, icmp, udp, tcp;
+	uint32_t heap_avail, heap_used, heap_max, heap_err;
+	struct net_sys_stats sem, mutex, mbox;
 };
 
 #define AF_UNSPEC	0
@@ -183,6 +212,7 @@ struct net_ifconfig
 #define EWOULDBLOCK	EAGAIN
 #define ENOMEM		12
 #define EFAULT		14
+#define ENODEV		19
 #define EINVAL		22
 #define EMFILE		24
 #define ENOTTY		25
@@ -246,7 +276,9 @@ const char *gai_strerror(int err);
 
 /* Resolve a host name or dotted quad to an IPv4 address (network order). */
 int gethostbyname4(const char *name, struct in_addr *out);
-int ifconfig_get(struct net_ifconfig *info);
+/* Interface number index (0, 1, ...); fails with ENODEV past the last one. */
+int ifconfig_get(int index, struct net_ifconfig *info);
+int netstat_get(struct net_stats *stats);
 
 uint16_t htons(uint16_t x);
 uint16_t ntohs(uint16_t x);
