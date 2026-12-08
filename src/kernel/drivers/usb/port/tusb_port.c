@@ -7,7 +7,7 @@
 #include <arch/x86/acpi.h>
 #include <drivers/pci.h>
 #include <arch/x86/mmio.h>
-#include <usb/usb.h>
+#include <drivers/usb/usb.h>
 #include "tusb.h"
 
 #define OHCI_HC_RH_DESCRIPTOR_A  0x48

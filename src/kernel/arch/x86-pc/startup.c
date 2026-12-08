@@ -45,7 +45,7 @@
 #include <drivers/ramdisk.h>
 #include <lib/c/stdlib.h>
 
-#include <usb/usb.h>
+#include <drivers/usb/usb.h>
 
 #define TIMER_INTERRUPT    0x20
 #define SPURIOUS_INTERRUPT 0xff

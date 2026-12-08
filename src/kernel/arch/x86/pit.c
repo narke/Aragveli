@@ -12,7 +12,7 @@
 #include <arch/x86//irq.h>
 #include <process/scheduler.h>
 #include <process/thread.h>
-#include <usb/usb.h>
+#include <drivers/usb/usb.h>
 
 #include "pit.h"
 

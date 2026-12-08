@@ -21,14 +21,14 @@ FATFS_DIR      = fs/fatfs
 FATFS_INCLUDES = -isystem $(PWD)/$(FATFS_DIR)/port/include
 CFLAGS  += $(FATFS_INCLUDES)
 
-TUSB_DIR      = usb/tinyusb/src
-TUSB_INCLUDES = -isystem $(PWD)/lib/c -isystem $(PWD)/usb/port/include \
+TUSB_DIR      = drivers/usb/tinyusb/src
+TUSB_INCLUDES = -isystem $(PWD)/lib/c -isystem $(PWD)/drivers/usb/port/include \
                 -isystem $(PWD)/$(TUSB_DIR)
 CFLAGS += $(TUSB_INCLUDES)
 
-ASM_SOURCES=$(shell find . -name "*.asm" -not -path "./usb/tinyusb/*")
+ASM_SOURCES=$(shell find . -name "*.asm" -not -path "./drivers/usb/tinyusb/*")
 C_SOURCES=$(shell find . -name "*.c" -not -path "./net/lwip/*" \
-	  -not -path "./usb/tinyusb/*" \
+	  -not -path "./drivers/usb/tinyusb/*" \
 	  -not -path "./$(FATFS_DIR)/ff.c" -not -path "./$(FATFS_DIR)/ffunicode.c")
 
 LWIP_SOURCES = $(wildcard $(LWIP_DIR)/core/*.c) \
