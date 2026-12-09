@@ -395,6 +395,7 @@ msc_mount_thread(uint32_t arg)
 	}
 
 	mutex_unlock(msc_mount_lock);
+	usb_notify_boot_ready();
 	thread_exit();
 }
 

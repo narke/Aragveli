@@ -165,6 +165,17 @@ smp_init_thread(uint32_t arg)
 	SmpInit();
 }
 
+static void
+user_boot_thread(uint32_t arg)
+{
+	(void)arg;
+
+	/* Let USB MSC auto-mount finish before the shell prompt. */
+	usb_wait_boot_ready(3000);
+	process_create_from_elf("/shell.elf");
+	thread_exit();
+}
+
 // The kernel entry point. All starts from here!
 void
 aragveli_main(uint32_t magic, uint32_t address)
@@ -270,7 +281,7 @@ aragveli_main(uint32_t magic, uint32_t address)
 
 	process_init();
 
-	/* ELF loading (IRQs stay off until the first scheduled thread irets) */
-	process_create_from_elf("/shell.elf");
+	/* Shell starts after USB boot settle; IRQs stay off until first iret */
+	thread_kernel_create("user-boot", user_boot_thread, NULL);
 	scheduler_start();
 }

@@ -5,12 +5,39 @@
 #include "usb.h"
 
 static semaphore_t *usb_sem;
+static semaphore_t *usb_boot_sem;
+static bool usb_boot_signaled;
 
 void
 usb_wakeup(void)
 {
 	if (usb_sem != NULL)
+	{
 		semaphore_up(usb_sem);
+	}
+}
+
+void
+usb_notify_boot_ready(void)
+{
+	if (usb_boot_sem == NULL || usb_boot_signaled)
+	{
+		return;
+	}
+
+	usb_boot_signaled = true;
+	semaphore_up(usb_boot_sem);
+}
+
+void
+usb_wait_boot_ready(uint32_t timeout_ms)
+{
+	if (usb_boot_sem == NULL)
+	{
+		return;
+	}
+
+	(void)semaphore_down_timeout(usb_boot_sem, timeout_ms);
 }
 
 static void
@@ -24,6 +51,7 @@ usb_thread(uint32_t arg)
 	if (!tusb_init(0, &init))
 	{
 		kprintf("USB: OHCI host controller init failed\n");
+		usb_notify_boot_ready();
 		thread_exit();
 	}
 
@@ -44,6 +72,7 @@ usb_setup(void)
 	}
 
 	usb_sem = semaphore_create(0);
+	usb_boot_sem = semaphore_create(0);
 	thread_kernel_create("usb", usb_thread, NULL);
 }
 
